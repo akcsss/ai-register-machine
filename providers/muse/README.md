@@ -86,6 +86,31 @@ Batch concurrency comes from multiple runner processes (see
   property). `one_mail.poll_otp` treats `sender_hint` as a hard sender
   substring filter — hinting `"muse"` silently drops every code and always
   ends in a 180s `mail_miss`. The adapter passes `"account.meta.com"`.
+- **`country=` does not change the exit IP.** Shifter's free tier runs one
+  fixed egress (85.195.109.194 / Frankfurt / AS29066) whatever `country=` says;
+  the parameter only swaps locale + timezone. Per-country IP isolation is
+  therefore impossible on the free proxy — useful to know before "try another
+  country" is proposed as a fix for a per-IP wall.
+- **Meta refuses signups with a modal dialog once the exit IP has minted too
+  many accounts that day.** Wording varies: `You can't create a new account
+  right now.` and `You aren't able to create an account based on the information
+  you provided.` (~640×177, `role=dialog`, covers Confirm — `elementFromPoint`
+  at the button returns the dialog). It can appear at OTP→profile or right
+  after Confirm. `refused_reason()` normalises curly apostrophes and matches a
+  marker set (`cannot/can't/unable/aren't able … create a new account`), never
+  bare `Something went wrong`; the flow fails fast as
+  `registration_disallowed` (RUN12: ~20s, `CONTRACT_EXIT:2`). It clears
+  on Meta's own schedule — retry later or from a different egress.
+- **The profile is A/B-split into one or two steps.** Shape A: one
+  `Finish creating your account` page with name + birthday. Shape B:
+  `What's your birthday?` (three comboboxes only) → advance → name page.
+  `wait_profile()` accepts both; B runs `fill_birthday` → `click_advance`
+  (`Continue/Next/Confirm/Save/Agree/Done`) → wait for the name page.
+- **Provisioning is a real state, not a failure.** After Confirm the funnel
+  can sit on `Setting up Muse / Preparing… This may take a few minutes`.
+  `classify_landing` returns the neutral `LANDING_SETUP`; `_await_landing`
+  polls up to `LANDING_TIMEOUT_S=300s` and `/access` recheck keeps waiting too.
+  Only a setup state that outlives that window fails (`provider`).
 
 ## Error kinds
 

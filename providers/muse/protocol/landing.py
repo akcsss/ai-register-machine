@@ -11,14 +11,27 @@ import time
 from typing import Callable
 
 from providers.muse.protocol.constants import (
+    LANDING_BLOCKED,
     LANDING_LOGIN,
     LANDING_ONBOARDING,
     LANDING_READY,
+    LANDING_SETUP,
     LANDING_UNKNOWN,
     LANDING_WAITLIST,
     CONTINUE_TXT,
 )
-from providers.muse.protocol.shifter import build_url, human_click, muse_frame
+from providers.muse.protocol.shifter import (
+    build_url,
+    captcha_rect,
+    click_captcha,
+    cmp_visible,
+    dismiss_cmp,
+    human_click,
+    is_blocked,
+    muse_frame,
+    try_turnstile_inframe,
+    turnstile_ready,
+)
 
 LogFn = Callable[[str], None]
 
@@ -261,6 +274,38 @@ def ensure_landed(page, timeout: float = 120.0, log: LogFn = _noop) -> bool:
     return False
 
 
+# Meta phrases a refused signup differently per rejection reason (seen live):
+#   "You can't create a new account right now."
+#   "You aren't able to create an account based on the information you provided."
+# Kept as substrings of the normalized (curly apostrophes -> ') body text.
+REFUSAL_MARKERS = (
+    "create a new account right now",
+    "able to create an account",     # aren't/not able to create an account
+    "unable to create an account",
+    "cannot create an account",
+    "can't create an account",
+)
+
+
+def refused_reason(root) -> str:
+    """Signup refused outright? Returns the matched marker, else "".
+
+    Meta answers a rejected signup with a modal dialog that also covers the
+    Confirm button. Seen on the profile page right after Confirm when one exit
+    IP has minted too many accounts that day, and at the OTP→profile step.
+    The wording varies, so match a small marker set rather than one sentence.
+    """
+    try:
+        txt = root.inner_text("body") or ""
+    except Exception:
+        return ""
+    low = " ".join(txt.replace("\u2019", "'").lower().split())
+    for m in REFUSAL_MARKERS:
+        if m in low:
+            return m
+    return ""
+
+
 def classify_landing(page) -> tuple[str, str]:
     """Inspect the muse frame: ready / waitlist / login / onboarding / unknown.
 
@@ -275,10 +320,17 @@ def classify_landing(page) -> tuple[str, str]:
         txt = ""
     url = f.url
     low = txt.lower()
+    if refused_reason(f):
+        return LANDING_BLOCKED, txt
     if "join the waitlist" in low or "isn't available in your country" in low:
         return LANDING_WAITLIST, txt
     if "log in or create an account" in low or "mobile number or email" in low:
         return LANDING_LOGIN, txt
+    # Account exists and is being provisioned ("Setting up Muse / Preparing…
+    # This may take a few minutes"). Neutral: neither fail nor click.
+    if ("setting up muse" in low or "preparing" in low
+            or "this may take a few minutes" in low):
+        return LANDING_SETUP, txt
     if find_continue(f):
         return LANDING_ONBOARDING, txt
     if "access/disclosure" in url or "get started with muse" in low:
@@ -288,6 +340,46 @@ def classify_landing(page) -> tuple[str, str]:
     return LANDING_UNKNOWN, txt
 
 
+def pass_gate(page, timeout: float = 120.0, log: LogFn = _noop) -> bool:
+    """Clear the Shifter gate (cookie CMP + captcha) without waiting for a form.
+
+    Signup uses ``handle_gate()``, which waits for the email form. The
+    ``/access`` recheck has no form (the account is already logged in), so
+    waiting for EMAIL_JS there burns the whole timeout. This variant returns
+    as soon as the muse frame renders real content.
+    """
+    t0 = time.time()
+    clicks = 0
+    cmp_tries = 0
+    while time.time() - t0 < timeout:
+        f = muse_frame(page)
+        if f:
+            try:
+                txt = f.inner_text("body")
+            except Exception:
+                txt = ""
+            txt = (txt or "").strip()
+            if txt and "正在加载您的网站" not in txt and "正在通过Shifter" not in txt:
+                return True
+        if cmp_tries < 3 and cmp_visible(page):
+            cmp_tries += 1
+            dismiss_cmp(page, log)
+            page.wait_for_timeout(2000)
+            continue
+        if is_blocked(page) and clicks < 3:
+            clicked = turnstile_ready(page) and try_turnstile_inframe(page, log)
+            if not clicked:
+                r = captcha_rect(page)
+                if r:
+                    log(f"验证框 {r['kind']} {r['x']:.0f},{r['y']:.0f} -> 点一次")
+                    click_captcha(page, r)
+            clicks += 1
+            page.wait_for_timeout(8000)
+            continue
+        page.wait_for_timeout(1500)
+    return False
+
+
 def recheck_access(page, country: str, timeout: float = 180.0,
                    log: LogFn = _noop) -> tuple[str, str]:
     """When the landing is unclear, go to /access and re-evaluate login state."""
@@ -295,7 +387,7 @@ def recheck_access(page, country: str, timeout: float = 180.0,
 
     finish_onboarding(page, timeout=45, max_clicks=3, log=log)
     state, txt = classify_landing(page)
-    if state in (LANDING_READY, LANDING_WAITLIST):
+    if state in (LANDING_READY, LANDING_WAITLIST, LANDING_SETUP, LANDING_BLOCKED):
         log(f"当前页已是 {state}，无需再跳 /access")
         return state, txt
     log("落地未知，复核 /access …")
@@ -308,16 +400,21 @@ def recheck_access(page, country: str, timeout: float = 180.0,
     if state in (LANDING_READY, LANDING_WAITLIST):
         log(f"复核结果: {state}")
         return state, txt
-    from providers.muse.protocol.shifter import handle_gate
-    handle_gate(page, timeout=timeout, log=log)
-    t0 = time.time()
-    while time.time() - t0 < 90:
+    # New proxy session: clear its own CMP + captcha, but don't wait for a
+    # form that this page will never show.
+    pass_gate(page, timeout=min(timeout, 120.0), log=log)
+    deadline = time.time() + 300.0  # provisioning can take a few minutes
+    while time.time() < deadline:
         state, txt = classify_landing(page)
         if state == LANDING_ONBOARDING:
             log("复核页还有 Continue 没点，补点")
             finish_onboarding(page, timeout=45, max_clicks=3, log=log)
             continue
-        if state in (LANDING_READY, LANDING_WAITLIST, LANDING_LOGIN):
+        if state == LANDING_SETUP:
+            log("复核页显示账号 provisioning 中，继续等")
+            page.wait_for_timeout(5000)
+            continue
+        if state in (LANDING_READY, LANDING_WAITLIST, LANDING_LOGIN, LANDING_BLOCKED):
             log(f"复核结果: {state}")
             return state, txt
         page.wait_for_timeout(3000)

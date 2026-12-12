@@ -81,6 +81,13 @@ PROFILE_JS = """() => {
     const i = document.querySelector('input[aria-label="First name"], input[placeholder="First name"]');
     return /Finish creating your account/i.test(t) && !!i;
 }"""
+# Meta A/B-splits the profile into two steps: first "What's your birthday?"
+# (three comboboxes only), then the name page. Both shapes are accepted.
+BIRTHDAY_JS = """() => {
+    const t = document.body ? document.body.innerText : '';
+    const n = document.querySelectorAll('[aria-label="Month"], [aria-label="Day"], [aria-label="Year"]').length;
+    return /(your birthday|birthday)/i.test(t) && n >= 2;
+}"""
 
 # Onboarding "continue" buttons — the last step MUST be clicked, otherwise the
 # server parks the account on the waitlist (battle rule; see README).
@@ -111,11 +118,18 @@ MONTHS: dict[str, str] = {
 
 # ---------------------------------------------------------------- landing
 
-# Landing states: ready / waitlist / login / onboarding / unknown.
+# Landing states: ready / waitlist / login / onboarding / setup / unknown.
 LANDING_READY = "ready"
 LANDING_WAITLIST = "waitlist"
 LANDING_LOGIN = "login"
 LANDING_ONBOARDING = "onboarding"
+# Account created but still provisioning ("Setting up Muse / Preparing…");
+# neutral state: keep polling, never fail and never click anything.
+LANDING_SETUP = "setup"
+# Meta refused the signup outright ("Something went wrong / You can't create a
+# new account right now") — usually a per-IP rate limit after a few accounts.
+# Terminal for this attempt: no retry inside the same session.
+LANDING_BLOCKED = "blocked"
 LANDING_UNKNOWN = "unknown"
 
 # ---------------------------------------------------------------- timing defaults
@@ -123,7 +137,7 @@ LANDING_UNKNOWN = "unknown"
 GATE_TIMEOUT_S = 180.0
 EMAIL_READY_TIMEOUT_S = 60.0
 OTP_TIMEOUT_S = 180.0
-LANDING_TIMEOUT_S = 150.0
+LANDING_TIMEOUT_S = 300.0
 FINISH_ONBOARDING_TIMEOUT_S = 180.0
 ROUND_TIMEOUT_S = 900.0
 FISSION_SUBS = 30

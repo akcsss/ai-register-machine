@@ -16,17 +16,22 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from providers.muse.protocol.constants import (
+    BIRTHDAY_JS,
     CODE_JS,
     EMAIL_JS,
     GEO,
+    LANDING_BLOCKED,
     LANDING_ONBOARDING,
     LANDING_READY,
+    LANDING_SETUP,
+    LANDING_TIMEOUT_S,
     LANDING_WAITLIST,
     MONTHS,
     MUSE_TARGET,
@@ -41,6 +46,7 @@ from providers.muse.protocol.landing import (
     ensure_landed,
     finish_onboarding,
     recheck_access,
+    refused_reason,
 )
 from providers.muse.protocol.mailbox import (
     append_ledger,
@@ -190,9 +196,13 @@ def fill_email_until_ready(page, frame, email_addr: str, rounds: int = 6,
 
 
 def pick_option(page, frame, combo, value: str, scroll: bool = False) -> bool:
-    """Open a combobox and click the exact option; scroll virtual lists (Year)."""
+    """Open a combobox and click the exact option; scroll virtual lists (Year).
+
+    The click carries a short timeout: when Meta's refusal dialog covers the
+    form, the default 30s per click would stall a whole retry loop for minutes.
+    """
     try:
-        combo.click()
+        combo.click(timeout=4000)
     except Exception:
         return False
     page.wait_for_timeout(300)
@@ -237,12 +247,163 @@ def read_combos(frame) -> list[str | None]:
     })""")
 
 
+def fill_birthday(page, frame, month: str, day: str, year: str,
+                  log: LogFn = _noop) -> bool:
+    """Pick the three birthday comboboxes and read them back (3 attempts)."""
+    want = {"Month": month, "Day": day, "Year": year}
+    for attempt in range(3):
+        reason = page_refusal(page)
+        if reason:
+            raise MuseFlowError(
+                "landing", f"Meta 拒绝建号（{reason}）", "registration_disallowed")
+        for key, idx in (("Month", 0), ("Day", 1), ("Year", 2)):
+            combos = frame.locator('[aria-label="Month"], [aria-label="Day"], [aria-label="Year"]')
+            if idx < combos.count():
+                pick_option(page, frame, combos.nth(idx), want[key], scroll=True)
+        page.wait_for_timeout(700)
+        got = read_combos(frame)
+        log(f"回读 {got} (第{attempt+1}次)")
+        if got == [month, day, year]:
+            return True
+    return False
+
+
+# Advance button on a split profile step ("Continue"/"Next"/"Confirm"/"Save").
+ADVANCE_TXT = re.compile(r"^(continue|next|confirm|save|agree|done)$", re.I)
+
+
+def click_advance(frame, log: LogFn = _noop) -> str:
+    """Click the first visible enabled advance button; return its label."""
+    try:
+        btns = frame.locator("button, [role=button]")
+        n = min(btns.count(), 40)
+    except Exception:
+        return ""
+    for i in range(n):
+        b = btns.nth(i)
+        try:
+            if not b.is_visible() or b.is_disabled():
+                continue
+            txt = (b.inner_text() or "").strip()
+            if not ADVANCE_TXT.match(txt):
+                continue
+            b.click(timeout=5000)
+            log(f"拆分资料页：点 {txt!r}")
+            return txt
+        except Exception:
+            continue
+    return ""
+
+
+def step_controls(frame, limit: int = 10) -> str:
+    """Visible inputs + buttons of the current step (diagnostics)."""
+    try:
+        return frame.evaluate("""(n) => {
+            const vis = e => { const r = e.getBoundingClientRect();
+                               return r.width > 0 && r.height > 0; };
+            const inputs = [...document.querySelectorAll('input')].filter(vis)
+                .map(e => (e.getAttribute('aria-label') || e.placeholder || e.type || 'input')
+                          + (e.disabled ? '(disabled)' : ''));
+            const btns = [...document.querySelectorAll('button')].filter(vis)
+                .map(e => ((e.innerText||'').trim().slice(0,18)) + (e.disabled ? '(disabled)' : ''));
+            return 'inputs=' + JSON.stringify(inputs.slice(0, n))
+                 + ' buttons=' + JSON.stringify(btns.slice(0, n));
+        }""", limit)
+    except Exception as e:
+        return f"<controls err {str(e)[:60]}>"
+
+
+def wait_profile(page, timeout: float = 120.0, log: LogFn = _noop):
+    """Wait for either profile shape: ("name", frame) or ("birthday", frame).
+
+    Meta A/B-splits the profile: some sessions get one page with name +
+    birthday ("Finish creating your account"), others get a birthday-only page
+    ("What's your birthday?") followed by the name page. Accept both, stay on
+    the lookout for the refusal dialog, and dump the controls every 20s so a
+    third shape still yields exact evidence.
+    """
+    t0 = time.time()
+    hits: dict[str, int] = {"name": 0, "birthday": 0}
+    last_dump = 0.0
+    while time.time() - t0 < timeout:
+        reason = page_refusal(page)
+        if reason:
+            raise MuseFlowError(
+                "landing", f"Meta 拒绝建号（{reason}）", "registration_disallowed")
+        f = muse_frame(page)
+        if f:
+            kind = ""
+            try:
+                if f.evaluate(PROFILE_JS):
+                    kind = "name"
+                elif f.evaluate(BIRTHDAY_JS):
+                    kind = "birthday"
+            except Exception:
+                kind = ""
+            if kind:
+                hits[kind] += 1
+                if hits[kind] >= 2:
+                    log(f"[profile-{kind}] 就绪（{time.time()-t0:.0f}s）")
+                    return kind, f
+            else:
+                hits = {k: 0 for k in hits}
+                if time.time() - last_dump > 20:
+                    last_dump = time.time()
+                    log(f"[profile] 等资料页，当前控件 {step_controls(f)}")
+        page.wait_for_timeout(1500)
+    if muse_frame(page):
+        log(f"[profile] 超时现场控件 {step_controls(muse_frame(page))}")
+    raise TimeoutError("[profile-form] 超时未出现")
+
+
+def page_refusal(page) -> str:
+    """Scan the page and every frame for Meta's signup-refusal sentence.
+
+    The refusal is not guaranteed to live in the muse /service/ frame (seen
+    missing there during the OTP→profile transition), so scan everything.
+    """
+    roots = [page]
+    try:
+        roots.extend(list(page.frames))
+    except Exception:
+        pass
+    for root in roots:
+        r = refused_reason(root)
+        if r:
+            return r
+    return ""
+
+
+def frame_dump(page, limit: int = 10) -> str:
+    """One-line fingerprint of every frame, for timeout diagnostics."""
+    parts = []
+    try:
+        for fr in list(page.frames)[:limit]:
+            try:
+                t = (fr.inner_text("body") or "")[:70].replace("\n", " ")
+            except Exception:
+                t = "<no body>"
+            parts.append(f"{fr.url[:55]} :: {t}")
+    except Exception:
+        pass
+    return " | ".join(parts)
+
+
 def wait_frame(page, js: str, label: str, timeout: float = 180,
                log: LogFn = _noop):
-    """Wait until the muse /service/ frame exists and the probe passes twice."""
+    """Wait until the muse /service/ frame exists and the probe passes twice.
+
+    Meta's "You can't create a new account right now" dialog can land at any
+    step (seen at the OTP→profile transition), so every poll also checks for a
+    refusal and fails fast instead of burning the full timeout.
+    """
     t0 = time.time()
     hits = 0
     while time.time() - t0 < timeout:
+        reason = page_refusal(page)
+        if reason:
+            raise MuseFlowError(
+                "landing", f"Meta 拒绝建号（{reason}）", "registration_disallowed")
         f = muse_frame(page)
         if f:
             try:
@@ -257,6 +418,7 @@ def wait_frame(page, js: str, label: str, timeout: float = 180,
             else:
                 hits = 0
         page.wait_for_timeout(1500)
+    log(f"[{label}] 超时现场 frames: {frame_dump(page)}")
     raise TimeoutError(f"[{label}] 超时未出现")
 
 
@@ -401,25 +563,35 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
         frame.locator('button:has-text("Confirm")').first.click(force=True)
         log("已点 Confirm（验证码）")
 
-        # 6. profile page (name + birthday, read back after picking)
-        frame = wait_frame(page, PROFILE_JS, "profile-form", 120, log=log)
+        # 6. profile — Meta A/B-splits this into one page (name + birthday) or
+        # two (birthday-only → name). wait_profile accepts both shapes.
+        try:
+            kind, frame = wait_profile(page, 120, log=log)
+        except TimeoutError as e:
+            cdp_shot(page, SHOTS_DIR / "reg_fail_profile_form.png", log=log)
+            raise MuseFlowError("profile", str(e), "provider") from e
+
+        if kind == "birthday":
+            if not fill_birthday(page, frame, month, day, year, log=log):
+                cdp_shot(page, SHOTS_DIR / "reg_fail_birthday.png", log=log)
+                raise MuseFlowError("birthday", "生日三项没选对", "provider")
+            if not click_advance(frame, log=log):
+                cdp_shot(page, SHOTS_DIR / "reg_fail_birthday_next.png", log=log)
+                raise MuseFlowError("birthday", "拆分资料页找不到前进按钮", "provider")
+            try:
+                kind, frame = wait_profile(page, 120, log=log)
+            except TimeoutError as e:
+                cdp_shot(page, SHOTS_DIR / "reg_fail_name_form.png", log=log)
+                raise MuseFlowError("profile", str(e), "provider") from e
+
         type_slow(page, frame.locator('input[aria-label="First name"]').first, first, log=log)
         type_slow(page, frame.locator('input[aria-label="Last name"]').first, last, log=log)
 
-        want = {"Month": month, "Day": day, "Year": year}
-        for attempt in range(3):
-            for key, idx in (("Month", 0), ("Day", 1), ("Year", 2)):
-                combos = frame.locator('[aria-label="Month"], [aria-label="Day"], [aria-label="Year"]')
-                if idx < combos.count():
-                    pick_option(page, frame, combos.nth(idx), want[key], scroll=True)
-            page.wait_for_timeout(700)
-            got = read_combos(frame)
-            log(f"回读 {got} (第{attempt+1}次)")
-            if got == [month, day, year]:
-                break
-        else:
-            cdp_shot(page, SHOTS_DIR / "reg_fail_birthday.png", log=log)
-            raise MuseFlowError("birthday", "生日三项没选对，不点 Confirm", "provider")
+        # the combined shape also carries the birthday comboboxes
+        if frame.locator('[aria-label="Month"], [aria-label="Year"]').count() >= 2:
+            if not fill_birthday(page, frame, month, day, year, log=log):
+                cdp_shot(page, SHOTS_DIR / "reg_fail_birthday.png", log=log)
+                raise MuseFlowError("birthday", "生日三项没选对，不点 Confirm", "provider")
 
         conf = frame.locator('button:has-text("Confirm")').first
         try:
@@ -427,10 +599,31 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
         except Exception:
             enabled = False
         if not enabled:
-            cdp_shot(page, SHOTS_DIR / "reg_fail_profile.png", log=log)
-            raise MuseFlowError("profile", "Confirm 未启用", "provider")
-        conf.click()
-        log("已点 Confirm（资料）")
+            if not click_advance(frame, log=log):
+                cdp_shot(page, SHOTS_DIR / "reg_fail_profile.png", log=log)
+                raise MuseFlowError("profile", "Confirm 未启用", "provider")
+            log("已点前进按钮（资料）")
+        else:
+            conf.click()
+            log("已点 Confirm（资料）")
+
+        # Meta answers a refused signup with a modal dialog ("Something went
+        # wrong / You can't create a new account right now") that also covers
+        # the button — detect it within seconds instead of burning the landing
+        # + recheck timeouts on a page that will never move.
+        for _ in range(8):
+            page.wait_for_timeout(1000)
+            reason = page_refusal(page)
+            if reason:
+                append_ledger(address, "failed")
+                cdp_shot(page, SHOTS_DIR / "reg_fail_refused.png", log=log)
+                raise MuseFlowError(
+                    "landing", f"Meta 拒绝建号（{reason}）", "registration_disallowed")
+            try:
+                if not frame.evaluate(PROFILE_JS):  # profile page gone = accepted
+                    break
+            except Exception:
+                break
 
         # 7. onboarding tail: the final Continue MUST be consumed
         page.wait_for_timeout(5000)
@@ -450,11 +643,30 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
             cdp_shot(page, SHOTS_DIR / "landing_waitlist.png", log=log)
             raise MuseFlowError(
                 "landing", "进了 waitlist 等候区（不算成功）", "registration_disallowed")
+        if state == LANDING_BLOCKED:
+            append_ledger(address, "failed")
+            cdp_shot(page, SHOTS_DIR / "landing_blocked.png", log=log)
+            raise MuseFlowError(
+                "landing", "Meta 拒绝建号（You can't create a new account right now）",
+                "registration_disallowed")
         if state != LANDING_READY:
             state2, txt2 = recheck_access(page, opts.country, log=log)
             if state2 == "login":
                 append_ledger(address, "failed")
                 raise MuseFlowError("landing", "复核后是登录页 ⇒ 账号未建成", "provider")
+            if state2 == LANDING_BLOCKED:
+                append_ledger(address, "failed")
+                cdp_shot(page, SHOTS_DIR / "landing_blocked.png", log=log)
+                raise MuseFlowError(
+                    "landing", "复核页仍被拒（You can't create a new account right now）",
+                    "registration_disallowed")
+            if state2 == LANDING_SETUP:
+                # Account exists but the backend never finished provisioning
+                # inside the recheck window — not a waitlist, not a success.
+                append_ledger(address, "unknown")
+                cdp_shot(page, SHOTS_DIR / "landing_setup_timeout.png", log=log)
+                raise MuseFlowError(
+                    "landing", "账号仍在 provisioning（超过复核窗口）", "provider")
             if state2 not in (LANDING_READY, LANDING_WAITLIST):
                 append_ledger(address, "unknown")
                 cdp_shot(page, SHOTS_DIR / "landing_unknown.png", log=log)
@@ -569,16 +781,29 @@ def _code_form_visible(page, polls: int) -> bool:
 
 
 def _await_landing(page, country: str, log: LogFn = _noop) -> tuple[str, str]:
-    """Poll the landing classification; top up leftover Continue clicks."""
+    """Poll the landing classification; top up leftover Continue clicks.
+
+    ``setup`` (still provisioning) is a neutral state: keep polling, never
+    treat it as terminal — muse's "Setting up Muse / Preparing…" can hold for
+    several minutes before the account flips to ready.
+    """
     state, page_text = "unknown", ""
     t0 = time.time()
-    while time.time() - t0 < 60:
+    last_setup_log = 0.0
+    while time.time() - t0 < LANDING_TIMEOUT_S:
         state, page_text = classify_landing(page)
         if state == LANDING_ONBOARDING:
             log("落地页还有 Continue 没点，补点")
             finish_onboarding(page, timeout=60.0, max_clicks=3, log=log)
             continue
-        if state in (LANDING_READY, LANDING_WAITLIST):
+        if state == LANDING_SETUP:
+            now = time.time()
+            if now - last_setup_log > 30:
+                last_setup_log = now
+                log("账号 provisioning 中（Setting up Muse），继续等")
+            page.wait_for_timeout(5000)
+            continue
+        if state in (LANDING_READY, LANDING_WAITLIST, LANDING_BLOCKED):
             break
         page.wait_for_timeout(3000)
     return state, page_text

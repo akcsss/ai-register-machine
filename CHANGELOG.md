@@ -93,6 +93,42 @@ project versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **muse 落地页把「provisioning 中」误判成未知（2026-12-12 沙盒实测修复）**：
+  Confirm 之后账号会出现 `Setting up Muse / Preparing… This may take a few
+  minutes` 页，旧逻辑不认这一态，落 `unknown` 后 60s 就收工。现新增中性态
+  `LANDING_SETUP`（既不判失败也不点击），`_await_landing` 轮询上限提到
+  `LANDING_TIMEOUT_S=300s`，`recheck_access` 里 `/access` 复核同样按 5s 节奏
+  继续等；300s 仍是 setup 才按 `provider` 失败并落
+  `landing_setup_timeout.png`（此前 RUN6 就是在这里误杀）。
+- **muse 被 Meta 拒绝建号时白烧超时（2026-12-12 实测修复）**：同一出口 IP
+  当天建号过多后，Meta 用模态框回绝——
+  `Something went wrong / You can't create a new account right now.`（另一
+  变体 `You aren't able to create an account based on the information you
+  provided.`）。旧逻辑把它当成普通页面，`landing=unknown` 后两个超时
+  （120s + 300s）全部烧完才失败。现 `refused_reason()` 按标记集归一识别
+  （弯引号先归一成 `'`，只认建号相关措辞，不碰 `Something went wrong. Try
+  again.` 这类瞬态错误），`classify_landing` 首判 `LANDING_BLOCKED`；
+  `wait_frame` 每次轮询、`fill_birthday` 每次尝试、Confirm 之后 8s 窗口都
+  扫全帧拒绝语，命中即 `registration_disallowed` + ledger `failed` + 截图。
+  实测 RUN12 约 20s 报 `muse[landing]: Meta 拒绝建号（…）`，`CONTRACT_EXIT:2`
+  （此前 RUN7/RUN8/RUN9 各烧 2–6 分钟）。**甩锅边界**：拒绝是 Meta 侧对
+  出口 IP 的当天限额，`country=` 只改 locale/时区**不换出口 IP**（Shifter
+  免费层固定 85.195.109.194 / Frankfurt / AS29066），换国家绕不过去。
+- **muse 资料页 Meta A/B 拆成两步时必然 timeout（2026-12-12 实测修复）**：
+  一部分会话不是单页 `Finish creating your account`（姓名 + 生日），而是先
+  `What's your birthday?`（仅三个下拉）再姓名页。旧 `wait_frame(PROFILE_JS)`
+  只认单页形状，于是 RUN10 稳定 `[profile-form] 超时未出现`。现新增
+  `BIRTHDAY_JS` + `wait_profile()`（返回 `("name"|"birthday", frame)`，
+  两形状都连中两次才算就绪），拆分布 shape 走 `fill_birthday` → `click_advance`
+  （`Continue/Next/Confirm/Save/Agree/Done` 首个可见可用按钮）→ 再等姓名页；
+  单页 shape 仍按原路径，只是生日回读复用 `fill_birthday`。
+- **muse 资料页点击被拒绝弹窗盖住时每次白等 30s（2026-12-12）**：`pick_option`
+  的 `combo.click()` 默认 30s 超时，被模态框挡住时 3 轮 × 3 下拉会卡几分钟。
+  现点击带 `timeout=4000`，被盖时立刻落到 `page_refusal` 判定。
+- **muse 超时现场无取证（2026-12-12）**：`wait_frame` 超时前多打一行
+  `frames: <url :: 文本>` 全帧指纹，`wait_profile` 每 20s 及超时打
+  `step_controls`（可见 input/button + disabled 标记）。以后 Meta 再改页面
+  形状，日志本身带证据，不用再临时写 CDP 探针。
 - **muse gate 永远点不过：Shifter Cookie 同意遮罩吃掉全部点击（2026-12-12
   沙盒实测修复）**：验证弹层之下还有 `#shifter-cmp-backdrop`——1280×900、
   z-index 2147483646、`pointer-events: auto` 的全屏遮罩；`elementFromPoint`

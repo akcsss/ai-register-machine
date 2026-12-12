@@ -346,3 +346,51 @@ def test_adapter_maps_browser_error_to_session(monkeypatch) -> None:
     out = prov.register_one(email_source=_Source())
     assert out.ok is False
     assert out.error_kind == "session"
+
+
+# --- Meta 拒绝建号：只有明确句子才算 blocked，泛化错误不算 ---
+
+class _FakeRoot:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def inner_text(self, _sel: str) -> str:
+        return self._text
+
+
+def test_refused_reason_matches_meta_dialog() -> None:
+    from providers.muse.protocol.landing import refused_reason
+
+    txt = ("Something went wrong\n\nYou can\u2019t create a new account right "
+           "now.\n\nOK")
+    assert refused_reason(_FakeRoot(txt)) == "create a new account right now"
+
+
+def test_refused_reason_matches_wording_variant() -> None:
+    from providers.muse.protocol.landing import refused_reason
+
+    # seen live on the profile page (RUN11): a different refusal sentence
+    txt = ("Something went wrong\n\nYou aren\u2019t able to create an account "
+           "based on the information you provided.\n\nOK")
+    assert refused_reason(_FakeRoot(txt)) == "able to create an account"
+
+
+def test_refused_reason_ignores_generic_error() -> None:
+    from providers.muse.protocol.landing import refused_reason
+
+    assert refused_reason(_FakeRoot("Something went wrong. Try again.")) == ""
+    assert refused_reason(_FakeRoot("Finish creating your account")) == ""
+
+
+def test_classify_landing_marks_blocked(monkeypatch) -> None:
+    from providers.muse.protocol import landing as landing_mod
+    from providers.muse.protocol.constants import LANDING_BLOCKED
+
+    class _Frame(_FakeRoot):
+        url = "https://muse.ai/service"
+
+    monkeypatch.setattr(landing_mod, "muse_frame",
+                        lambda _page: _Frame("You can't create a new account right now"))
+    state, txt = landing_mod.classify_landing(object())
+    assert state == LANDING_BLOCKED
+    assert "new account" in txt
