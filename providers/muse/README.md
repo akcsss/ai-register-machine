@@ -101,6 +101,44 @@ Batch concurrency comes from multiple runner processes (see
   bare `Something went wrong`; the flow fails fast as
   `registration_disallowed` (RUN12: ~20s, `CONTRACT_EXIT:2`). It clears
   on Meta's own schedule — retry later or from a different egress.
+- **The limit is not per-IP only — 2026-12-13 counter-evidence.** After the
+  first 3 accounts (2026-12-12 12:26/13:52/15:13 UTC) every attempt was refused
+  at profile Confirm regardless of: 12 distinct HK exits (`clash-*` proxy nodes,
+  `proxy=true`; Tomorin/Komi/AWS HK; the dedicated `azure-hk-native-v4`
+  native IP `104.208.65.233`), a clean DE `velia.net`-class exit, 8 email
+  domains (tinyhost temp-mail **and** the one-mail catch-all `dengyie.tech`
+  that produced the only success), all 4 device classes, and per-run canvas
+  noise. So don't read "fresh IP" as "fresh identity": the refusal tracks a
+  broader client/app signal. Practical consequence: **a fresh HK exit is not
+  sufficient** — stop after 1–2 refusals, they harden the risk score.
+- **IP-pool egress: only `type_clash_proxy` + `__node_<name>` actually pins.**
+  On gateway `10.144.144.32:9101` the parametric username is
+  `muse__region_<r>__type_clash_proxy__tier_standard[__node_<n>]`; any other
+  `type_*` (`warp_ipv6`, `native_ipv4`, `residential`, …) is **silently
+  ignored** and falls back to the region default exit (HK: `103.99.60.40`, a
+  `proxy=true` IP). Use `GET :9100/v1/allocation/status` (no auth) for
+  `node_stats` (node name / region / exit_ip / account_count) and
+  `ip-api.com/json/<ip>` for the proxy flag. HK HKT/HKBN nodes
+  (`clash-2697*`, `clash-2696*`) are TLS-broken for HTTPS through the gateway
+  (`unexpected eof while reading`) — exclude them.
+- **Fingerprint cover requirements (see `protocol/fingerprint.py`).** The
+  launcher **must** start Xvfb at `1920x1080x24` (`xvfb-run -s "-screen 0
+  1920x1080x24"`) — every device class targets that geometry, and a
+  1280×1024 screen would clip the window and contradict the profile. Device
+  UA/Client Hints/hardware are randomized per run; the **UI language is pinned
+  to `en-US`** (`constants.UI_LOCALE`) while the **timezone follows the exit
+  country** (`constants.GEO`), because muse.ai localizes its DOM from
+  `Accept-Language` and every selector/word matcher here is English-only —
+  a zh-HK browser gets `手機號碼或電郵地址` / `繼續` and the first form times
+  out.
+- **`add_init_script` never fires over `connect_over_cdp`.** patchright routes
+  it through `install_inject_route()`, which only exists for Playwright-owned
+  contexts; a raw CDP `Page.addScriptToEvaluateOnNewDocument` does not fire
+  either (verified on example.com and muse.ai). `apply_fp_runtime()` patches
+  every frame with `frame.evaluate` and must be re-run after navigation and
+  after gate handling. `init_script` returns a bare IIFE expression with no
+  trailing `;` — `evaluate(string)` wraps its argument in parentheses, so a
+  statement form is a SyntaxError.
 - **The profile is A/B-split into one or two steps.** Shape A: one
   `Finish creating your account` page with name + birthday. Shape B:
   `What's your birthday?` (three comboboxes only) → advance → name page.

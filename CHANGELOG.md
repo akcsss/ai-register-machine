@@ -187,6 +187,42 @@ project versioning follows [Semantic Versioning](https://semver.org/).
   (`mail_miss`×17, `session`×5, `oauth_callback`×2); 976 new `0600`
   `typesafe-*.json`; no `accounts.jsonl` append; no CPA inject.
 - README acknowledges the [LINUX DO](https://linux.do/) community.
+- **muse 指纹覆盖层 `providers/muse/protocol/fingerprint.py`（2026-12-13 新增）**：
+  Xvfb 下的 Chromium 每轮都是同一个自动化签名（X11 UA、SwiftShader
+  Vulkan renderer、1280×1024 屏、字体宽度全同、`navigator.webdriver` 未清），
+  正是 Meta 按设备聚类的前提。新增 4 个自洽的消费级设备类
+  （`win-intel-uhd630` / `win-nvidia-gtx1660` / `win-amd-rx6600` / `mac-m1`），
+  每轮随机取一个；UA 按 Chrome UA-reduction 冻结为 `154.0.0.0`，
+  Sec-CH-UA brand 表含 branded `Google Chrome`（不是 Chromium-only），
+  `platform`/`hardwareConcurrency`/`deviceMemory`/WebGL1+2 的 UNMASKED
+  vendor+renderer 全部互相一致；`fullVersion` 用真实构建 `154.0.8037.57`
+  （`MUSE_CHROME_VERSION` 可覆盖）。canvas 读回按轮写 ±1 噪声（同一机器
+  字体/光栅器逐字节相同，否则每次聚成同一台设备）。12 项单测含
+  `node --check` 校验生成的 JS。
+- **muse 指纹注入通道修正**：patchright 的 `add_init_script` 在
+  `connect_over_cdp` 上下文里是空操作（走 `install_inject_route()`，该函数
+  只对 Playwright 自有 context 存在；裸 CDP `Page.addScriptToEvaluateOnNewDocument`
+  同样不触发，已在 example.com / muse.ai 实测）。新增
+  `apply_fp_runtime()` 逐帧 `frame.evaluate` 注入，导航后与 gate 处理后各
+  重打一次（muse.ai 保持单一 document，`?aymh_complete=1` 是 history 改写，
+  故运行时补丁不会丢）。`init_script` 生成裸 IIFE 表达式、无尾 `;`
+  （`evaluate(string)` 会包进括号，语句式会 SyntaxError）。
+- **muse 界面语言必须固定英文（2026-12-13 实测修复）**：muse.ai 按
+  `Accept-Language` 本地化，而本流程的 DOM 探针与文案匹配全是英文
+  （`EMAIL_JS` / `CODE_JS` / `PROFILE_JS` / `BIRTHDAY_JS` /
+  `refused_reason`）。指纹层开始真正下发 `acceptLanguage` 后，`zh-HK`
+  让页面渲染成繁体（`手機號碼或電郵地址` / `繼續`），`[email-form]` 直接
+  超时。现 `constants.GEO` 只保留 country→tz（跟出口地区），UI 语言由
+  `UI_LOCALE` 固定 `en-US`（`MUSE_UI_LOCALE` 可覆盖），`navigator.languages`
+  按 `[locale, base, en]` 去重（英文时不会出现 `["en-US","en","en"]`）。
+- **tinyhost 无时区时间戳被误判为过期（2026-12-13 实测修复）**：Meta 的
+  注册邮件时间戳是 PST，tinyhost 重排成 ISO 时**丢掉 offset**
+  （`2026-12-12T11:15:23` 实为 19:15 UTC 到达）。旧逻辑按 UTC 解释后读成
+  8 小时前，`since = started - 15` 的新鲜度阈值直接把它丢掉 → 码明明在
+  邮箱里却报 `mail_miss`（`tln1pc4ekq@novasub.click` 码 748382 即此）。
+  现 `_parse_mail_ts()` 返回 `(epoch, tz_known)`，**只有带显式 offset/Z 的
+  时间戳才参与新鲜度裁剪**；地址每轮新铸、`used_codes` 已做去重，缺 offset
+  时宁可多收一封也不漏码。9 项单测覆盖 naive/Z/+08:00/epoch/空值。
 
 ## [1.6.4] - 2026-07-16
 

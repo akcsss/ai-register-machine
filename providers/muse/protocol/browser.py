@@ -20,8 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Iterator
 
-from providers.muse.protocol.constants import FP_INIT, PROFILE_ROOT
-from providers.muse.protocol.constants import GEO
+from providers.muse.protocol.constants import GEO, PROFILE_ROOT, UI_LOCALE
 
 
 def find_chrome() -> str:
@@ -80,10 +79,30 @@ def cdp_alive(port: int) -> bool:
         return False
 
 
-def launch(profile_dir: Path, port: int, locale: str) -> subprocess.Popen:
-    """Start Chrome with a fresh user-data-dir + CDP port; wait for readiness."""
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    chrome = find_chrome()
+def resolve_egress(proxy: str) -> tuple[str, object | None]:
+    """Map a config proxy URL to the Chromium value + optional auth bridge.
+
+    Parametric gateway URLs carry their constraints (and our shared password)
+    in `user:pass@host`; Chrome refuses userinfo with
+    net::ERR_NO_SUPPORTED_PROXIES. `resolve_browser_proxy` starts a 127.0.0.1
+    bridge that re-sends `Proxy-Authorization` upstream, so Chrome only ever
+    sees a credential-free local URL. Returns ("", None) when no proxy is set.
+    """
+    raw = str(proxy or "").strip()
+    if not raw:
+        return "", None
+    from proxy_bridge import resolve_browser_proxy
+
+    return resolve_browser_proxy(raw)
+
+
+def chrome_argv(chrome: str, profile_dir: Path, port: int, locale: str,
+                proxy: str = "") -> list[str]:
+    """Chrome argv for one attempt; `proxy` becomes --proxy-server.
+
+    `proxy` is the credential-free value from `resolve_egress` (the local auth
+    bridge when the upstream needs credentials).
+    """
     argv = [
         chrome,
         f"--user-data-dir={profile_dir.resolve()}",
@@ -103,8 +122,19 @@ def launch(profile_dir: Path, port: int, locale: str) -> subprocess.Popen:
         "--enable-unsafe-swiftshader",
         "--use-gl=angle",
         "--use-angle=swiftshader",
-        "about:blank",
     ]
+    if proxy:
+        argv.append(f"--proxy-server={proxy}")
+    argv.append("about:blank")
+    return argv
+
+
+def launch(profile_dir: Path, port: int, locale: str,
+           proxy: str = "") -> subprocess.Popen:
+    """Start Chrome with a fresh user-data-dir + CDP port; wait for readiness."""
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    chrome = find_chrome()
+    argv = chrome_argv(chrome, profile_dir, port, locale, proxy)
     kwargs: dict = {"close_fds": True}
     if platform.system() == "Windows":
         kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED | NEW_GROUP
@@ -170,11 +200,33 @@ def remove_profile(profile_dir: Path) -> None:
     shutil.rmtree(profile_dir, ignore_errors=True)
 
 
-def apply_fp(page, tz: str, locale: str, log=lambda _m: None) -> None:
-    """Local-engine fingerprint patch: timezone / locale / webdriver flag."""
-    langs = [locale, locale.split("-")[0], "en"]
+def apply_fp(page, tz: str, locale: str, log=lambda _m: None,
+             device: dict | None = None) -> dict:
+    """Give the page one coherent desktop identity: locale, tz, device class.
+
+    A single Linux+Xvfb+SwiftShader signature repeated every attempt is what
+    Meta's anti-abuse appears to meter ("You can't create a new account right
+    now" after a few accounts). Each attempt now presents one self-consistent
+    consumer desktop profile instead — see protocol/fingerprint.py.
+
+    Returns the cover so it can be re-applied after navigation; see
+    `apply_fp_runtime` for why a pre-navigation hook is not enough here.
+    """
+    from providers.muse.protocol.fingerprint import (
+        init_script,
+        languages,
+        pick_device_class,
+        user_agent,
+        user_agent_metadata,
+    )
+
+    dev = device or pick_device_class()
+    script = init_script(dev, languages(locale))
+    cover = {"device": dev["name"], "script": script}
     try:
-        page.add_init_script(FP_INIT % (langs,))
+        # Best-effort only: patchright routes this through install_inject_route(),
+        # which does not exist for a connect_over_cdp context (never fires there).
+        page.add_init_script(script)
     except Exception as e:
         log(f"注入初始化脚本失败: {e}")
     try:
@@ -184,9 +236,47 @@ def apply_fp(page, tz: str, locale: str, log=lambda _m: None) -> None:
             cdp.send("Emulation.setLocaleOverride", {"locale": locale})
         except Exception:
             cdp.send("Emulation.setLocaleOverride", {"locale": locale.split("-")[0]})
-        log(f"指纹: tz={tz} locale={locale}")
+        # UA + Client Hints must move together, otherwise UA-CH cross-checks
+        # flag the mismatch (branded Chrome vs Chromium-only brand list is a tell).
+        cdp.send(
+            "Network.setUserAgentOverride",
+            {
+                "userAgent": user_agent(dev),
+                "acceptLanguage": f"{locale},en",
+                "platform": dev["platform"],
+                "userAgentMetadata": user_agent_metadata(dev),
+            },
+        )
+        log(f"指纹: tz={tz} locale={locale} device={dev['name']}")
     except Exception as e:
         log(f"指纹时区设置跳过: {e}")
+    apply_fp_runtime(page, cover, log=log)
+    return cover
+
+
+def apply_fp_runtime(page, cover: dict, log=lambda _m: None) -> int:
+    """Re-apply the device cover to every frame of the *current* document.
+
+    Why this exists: over connect_over_cdp patchright's add_init_script goes
+    through install_inject_route(), which only exists for Playwright-owned
+    contexts, so the pre-navigation hook silently never fires (verified on
+    example.com and muse.ai). A runtime evaluate does stick — and muse.ai keeps
+    a single document (its ?aymh_complete= rewrite is a history-API call), so
+    this is the path that actually changes what the page can see.
+
+    Call it after every navigation; returns the number of frames patched.
+    """
+    script = cover.get("script") if isinstance(cover, dict) else ""
+    if not script:
+        return 0
+    patched = 0
+    for frame in list(page.frames):
+        try:
+            frame.evaluate(script)
+            patched += 1
+        except Exception as e:
+            log(f"指纹注入跳过一帧: {e}")
+    return patched
 
 
 def rand_identity(rng=None) -> tuple[str, str, str, str, str]:
@@ -208,11 +298,16 @@ class TempBrowser:
     """
 
     def __init__(self, *, country: str = "hk", keep: bool = False,
-                 ws_or_port: str | int = "") -> None:
+                 ws_or_port: str | int = "", proxy: str = "") -> None:
         self.country = country
         self.keep = keep
         self.ws_or_port = str(ws_or_port or "").strip()
-        self.tz, self.locale = GEO.get(country.lower(), GEO["hk"])
+        self.proxy = str(proxy or "").strip()
+        # Chromium reads --proxy-server, so credentials ride a local bridge.
+        self.chrome_proxy = ""
+        self.bridge: object | None = None
+        self.tz = GEO.get(country.lower(), GEO["hk"])
+        self.locale = UI_LOCALE
         self.port = 0
         self.proc: subprocess.Popen | None = None
         self.profile_dir: Path | None = None
@@ -230,7 +325,9 @@ class TempBrowser:
         tag = time.strftime("%m%d%H%M%S") + f"_{os.getpid()}"
         self.profile_dir = PROFILE_ROOT / f"{self.country}_{tag}"
         self.port = pick_port()
-        self.proc = launch(self.profile_dir, self.port, self.locale)
+        # Start the auth bridge first: Chrome must get a live local proxy.
+        self.chrome_proxy, self.bridge = resolve_egress(self.proxy)
+        self.proc = launch(self.profile_dir, self.port, self.locale, self.chrome_proxy)
         return self
 
     @property
@@ -244,5 +341,13 @@ class TempBrowser:
         if self.reused:
             return
         kill_tree(self.proc, self.profile_dir)
+        if self.bridge is not None:
+            try:
+                stop = getattr(self.bridge, "stop", None)
+                if callable(stop):
+                    stop()
+            except Exception:
+                pass
+            self.bridge = None
         if self.profile_dir is not None and not self.keep:
             remove_profile(self.profile_dir)

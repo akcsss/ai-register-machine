@@ -21,7 +21,6 @@ from providers.muse.protocol.constants import (
     CONTINUE_TXT,
 )
 from providers.muse.protocol.shifter import (
-    build_url,
     captcha_rect,
     click_captcha,
     cmp_visible,
@@ -381,9 +380,14 @@ def pass_gate(page, timeout: float = 120.0, log: LogFn = _noop) -> bool:
 
 
 def recheck_access(page, country: str, timeout: float = 180.0,
-                   log: LogFn = _noop) -> tuple[str, str]:
-    """When the landing is unclear, go to /access and re-evaluate login state."""
+                   log: LogFn = _noop, proxy: str = "") -> tuple[str, str]:
+    """When the landing is unclear, go to /access and re-evaluate login state.
+
+    `proxy` set = direct mode: the browser is already on the target egress, so
+    /access is opened plainly and there is no Shifter gate to clear.
+    """
     from providers.muse.protocol.constants import MUSE_ACCESS
+    from providers.muse.protocol.shifter import target_url
 
     finish_onboarding(page, timeout=45, max_clicks=3, log=log)
     state, txt = classify_landing(page)
@@ -392,7 +396,7 @@ def recheck_access(page, country: str, timeout: float = 180.0,
         return state, txt
     log("落地未知，复核 /access …")
     try:
-        page.goto(build_url(MUSE_ACCESS, country),
+        page.goto(target_url(MUSE_ACCESS, country, proxy),
                   wait_until="domcontentloaded", timeout=90000)
     except Exception as e:
         log(f"复核跳转失败: {e}")
@@ -402,7 +406,8 @@ def recheck_access(page, country: str, timeout: float = 180.0,
         return state, txt
     # New proxy session: clear its own CMP + captcha, but don't wait for a
     # form that this page will never show.
-    pass_gate(page, timeout=min(timeout, 120.0), log=log)
+    if not proxy:
+        pass_gate(page, timeout=min(timeout, 120.0), log=log)
     deadline = time.time() + 300.0  # provisioning can take a few minutes
     while time.time() < deadline:
         state, txt = classify_landing(page)

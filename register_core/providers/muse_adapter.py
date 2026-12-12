@@ -41,6 +41,7 @@ class MuseProvider:
         unique_ip: bool = False,
         keep_browser: bool = False,
         otp_timeout_s: float = 180,
+        proxy: str | None = None,
         **_: Any,
     ) -> None:
         self.email_source_name = (
@@ -51,6 +52,7 @@ class MuseProvider:
         self.redeem_code = (redeem_code or "").strip()
         self.unique_ip = unique_ip
         self.keep_browser = keep_browser
+        self.proxy = (proxy or os.environ.get("MUSE_PROXY") or "").strip()
         self.otp_timeout_s = float(os.environ.get("MUSE_OTP_TIMEOUT") or otp_timeout_s)
 
     # ------------------------------------------------------------------
@@ -86,6 +88,7 @@ class MuseProvider:
         unique_ip = bool(extra.get("unique_ip", self.unique_ip))
         keep_browser = bool(extra.get("keep_browser", self.keep_browser))
         ws_or_port = str(extra.get("ws_or_port") or "").strip()
+        proxy = str(extra.get("proxy") or self.proxy or "").strip()
         log = extra.get("_log") or _default_log
 
         mailbox = source.allocate()
@@ -99,6 +102,7 @@ class MuseProvider:
             invite_mode=invite_mode,
             redeem_code=redeem_code,
             unique_ip=unique_ip,
+            proxy=proxy,
             keep_browser=keep_browser,
             ws_or_port=ws_or_port,
             otp_timeout_s=float(extra.get("otp_timeout_s") or self.otp_timeout_s),

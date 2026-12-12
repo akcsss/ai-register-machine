@@ -394,3 +394,210 @@ def test_classify_landing_marks_blocked(monkeypatch) -> None:
     state, txt = landing_mod.classify_landing(object())
     assert state == LANDING_BLOCKED
     assert "new account" in txt
+
+
+# --- 上游代理出口（IP-Pool HK 直连模式） ---
+
+def test_chrome_argv_adds_proxy_server_only_when_set() -> None:
+    from pathlib import Path
+    from providers.muse.protocol.browser import chrome_argv
+
+    plain = chrome_argv("/usr/bin/chromium", Path("/tmp/p"), 9301, "en-US")
+    assert not any(a.startswith("--proxy-server") for a in plain)
+    assert plain[-1] == "about:blank"
+
+    proxied = chrome_argv("/usr/bin/chromium", Path("/tmp/p"), 9301, "en-US",
+                          "socks5://10.144.144.2:10801")
+    assert "--proxy-server=socks5://10.144.144.2:10801" in proxied
+    assert proxied[-1] == "about:blank"
+
+
+def test_target_url_direct_only_with_proxy() -> None:
+    from providers.muse.protocol.shifter import build_url, target_url
+
+    target = "https://muse.ai/"
+    assert target_url(target, "hk", "socks5://10.144.144.2:10801") == target
+    assert target_url(target, "hk", "") == build_url(target, "hk")
+
+
+class _FakeFrame:
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+
+class _FakePage:
+    def __init__(self, url: str, frames: list) -> None:
+        self.url = url
+        self.frames = frames
+        self.main_frame = _FakeFrame(url)
+
+
+def test_muse_frame_falls_back_to_top_frame_on_muse_direct() -> None:
+    from providers.muse.protocol.shifter import muse_frame
+
+    # direct mode: SPA keeps the top frame on muse.ai/, no /service/ iframe
+    page = _FakePage("https://muse.ai/",
+                     [_FakeFrame("https://muse.ai/"),
+                      _FakeFrame("https://x-marketing.fbthirdpartypixel.com/tr/muse-ai/")])
+    f = muse_frame(page)
+    assert f is page.main_frame
+
+
+def test_muse_frame_prefers_service_iframe_and_never_returns_shifter() -> None:
+    from providers.muse.protocol.shifter import muse_frame
+
+    service = _FakeFrame("https://muse.ai/service/signup")
+    page = _FakePage("https://shifter.io/cn/web-proxy/browse?url=x",
+                     [_FakeFrame("https://shifter.io/cn/web-proxy/browse?url=x"), service])
+    assert muse_frame(page) is service
+
+    # Shifter top page with no /service/ frame -> None, never the Shifter doc
+    page2 = _FakePage("https://shifter.io/cn/web-proxy/browse?url=x",
+                      [_FakeFrame("https://shifter.io/cn/web-proxy/browse?url=x")])
+    assert muse_frame(page2) is None
+
+
+def test_recheck_access_uses_direct_url_in_proxy_mode(monkeypatch) -> None:
+    from providers.muse.protocol import landing as landing_mod
+
+    class _Page:
+        url = "https://muse.ai/"
+        frames: list = []
+        main_frame = None
+
+        def __init__(self) -> None:
+            self.visited: list[str] = []
+
+        def goto(self, url, **_kw):
+            self.visited.append(url)
+
+        def wait_for_timeout(self, _ms):
+            pass
+
+        def inner_text(self, _sel):
+            return "Log in or create an account"
+
+        def locator(self, *_a, **_k):
+            raise RuntimeError("no locator")
+
+    page = _Page()
+    # classify_landing -> login (not ready) so it takes the /access path
+    monkeypatch.setattr(landing_mod, "finish_onboarding", lambda *_a, **_k: True)
+    monkeypatch.setattr(landing_mod, "classify_landing", lambda _p: ("login", "txt"))
+    monkeypatch.setattr(landing_mod, "muse_frame", lambda _p: None)
+    monkeypatch.setattr(landing_mod.time, "time", lambda: 0.0)
+
+    landing_mod.recheck_access(page, "hk", timeout=1.0, proxy="socks5://x")
+    assert page.visited == ["https://muse.ai/access"]
+
+
+def test_resolve_egress_empty_and_credential_free() -> None:
+    from providers.muse.protocol.browser import resolve_egress
+
+    assert resolve_egress("") == ("", None)
+    # A credential-free socks URL is usable by Chrome as-is: no bridge process.
+    chrome_proxy, bridge = resolve_egress("socks5://10.144.144.2:10801")
+    assert chrome_proxy == "socks5://10.144.144.2:10801"
+    assert bridge is None
+
+
+def test_resolve_egress_gateway_url_starts_auth_bridge() -> None:
+    """Parametric gateway URLs keep their constraints in userinfo — Chrome
+    cannot parse that, so a local bridge must carry Proxy-Authorization."""
+    import base64
+
+    from providers.muse.protocol.browser import resolve_egress
+
+    url = ("http://muse__region_hk__type_clash_proxy__tier_standard"
+           "__node_clash-3332-skyward-32:tetherpool@10.144.144.32:9101")
+    chrome_proxy, bridge = resolve_egress(url)
+    assert chrome_proxy.startswith("http://127.0.0.1:")
+    assert bridge is not None
+    expected = base64.b64encode(
+        b"muse__region_hk__type_clash_proxy__tier_standard"
+        b"__node_clash-3332-skyward-32:tetherpool").decode("ascii")
+    assert bridge.auth_header == expected
+    bridge.stop()
+
+
+# --- 拒绝诊断：错误里要带 Meta 弹窗原文，而不只是一个匹配片段 ---
+
+class _FakeDialog:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def count(self) -> int:
+        return 1 if self._text else 0
+
+    def inner_text(self) -> str:
+        return self._text
+
+
+class _FakeLocator:
+    def __init__(self, dialog: "_FakeDialog") -> None:
+        self.first = dialog
+
+
+class _FakeDialogRoot:
+    """Frame stand-in: body always present, dialog only when one is set."""
+
+    def __init__(self, body: str, dialog: str = "") -> None:
+        self._body = body
+        self._dialog = dialog
+
+    def inner_text(self, _sel: str = "") -> str:
+        return self._body
+
+    def locator(self, _sel: str) -> _FakeLocator:
+        return _FakeLocator(_FakeDialog(self._dialog))
+
+
+def _dialog_page(body: str, dialog: str = "", frames: list | None = None):
+    page = _FakeDialogRoot(body, dialog)
+    page.frames = frames or []
+    return page
+
+
+def test_refusal_error_quotes_the_modal_dialog() -> None:
+    from providers.muse.protocol import flow as flow_mod
+
+    body = ("Something went wrong You aren't able to create an account based "
+            "on the information you provided.")
+    page = _dialog_page(body, dialog="You aren't able to create an account "
+                                    "based on the information you provided. OK")
+    err = flow_mod.refusal_error(page, "able to create an account")
+    assert err.kind == "registration_disallowed"
+    assert err.step == "landing"
+    assert "Meta 拒绝建号（able to create an account）" in err.message
+    # exact Meta wording is preserved, not just the matched marker
+    assert "based on the information you provided" in err.message
+    assert "\u2019" not in err.message  # apostrophes normalized
+
+
+def test_refusal_error_falls_back_to_frame_body() -> None:
+    from providers.muse.protocol import flow as flow_mod
+
+    # no dialog node -> whole-frame body (truncated) is the evidence
+    page = _dialog_page("You can't create a new account right now\nOK")
+    err = flow_mod.refusal_error(page, "create a new account right now")
+    assert "create a new account right now" in err.message
+
+
+def test_refusal_error_reads_a_child_frame(monkeypatch) -> None:
+    from providers.muse.protocol import flow as flow_mod
+
+    # refusal lives in the /service/ iframe while the top page looks clean
+    page = _dialog_page("Muse", frames=[_FakeDialogRoot("You can't create a new "
+                                                       "account right now")])
+    err = flow_mod.refusal_error(page)
+    assert "create a new account right now" in err.message
+
+
+def test_refusal_error_without_evidence_still_names_the_step() -> None:
+    from providers.muse.protocol import flow as flow_mod
+
+    page = _dialog_page("Something went wrong. Try again.")
+    err = flow_mod.refusal_error(page, "unknown")
+    assert err.message == "Meta 拒绝建号（unknown）"
+    assert err.kind == "registration_disallowed"
+

@@ -39,8 +39,15 @@ from providers.muse.protocol.constants import (
     SHOTS_DIR,
     OUTPUT_DIR,
     OTP_TIMEOUT_S,
+    UI_LOCALE,
 )
-from providers.muse.protocol.browser import TempBrowser, apply_fp, cdp_alive, rand_identity
+from providers.muse.protocol.browser import (
+    TempBrowser,
+    apply_fp,
+    apply_fp_runtime,
+    cdp_alive,
+    rand_identity,
+)
 from providers.muse.protocol.landing import (
     classify_landing,
     ensure_landed,
@@ -56,10 +63,10 @@ from providers.muse.protocol.mailbox import (
     used_local_parts,
 )
 from providers.muse.protocol.shifter import (
-    build_url,
     get_exit_ip,
     handle_gate,
     muse_frame,
+    target_url,
 )
 
 LogFn = Callable[[str], None]
@@ -254,8 +261,7 @@ def fill_birthday(page, frame, month: str, day: str, year: str,
     for attempt in range(3):
         reason = page_refusal(page)
         if reason:
-            raise MuseFlowError(
-                "landing", f"Meta 拒绝建号（{reason}）", "registration_disallowed")
+            raise refusal_error(page, reason)
         for key, idx in (("Month", 0), ("Day", 1), ("Year", 2)):
             combos = frame.locator('[aria-label="Month"], [aria-label="Day"], [aria-label="Year"]')
             if idx < combos.count():
@@ -328,8 +334,7 @@ def wait_profile(page, timeout: float = 120.0, log: LogFn = _noop):
     while time.time() - t0 < timeout:
         reason = page_refusal(page)
         if reason:
-            raise MuseFlowError(
-                "landing", f"Meta 拒绝建号（{reason}）", "registration_disallowed")
+            raise refusal_error(page, reason)
         f = muse_frame(page)
         if f:
             kind = ""
@@ -374,6 +379,58 @@ def page_refusal(page) -> str:
     return ""
 
 
+def refusal_body(page, limit: int = 240) -> str:
+    """Normalized text of the frame that carries the refusal.
+
+    Preferred source is Meta's `role=dialog` modal (that is where the refusal
+    sentence lives); falls back to the whole body of the offending frame. Kept
+    short: the point is to record *which* refusal wording Meta used, so the
+    next run can tell a per-IP daily cap from a domain/device rejection.
+    """
+    roots = [page]
+    try:
+        roots.extend(list(page.frames))
+    except Exception:
+        pass
+    for root in roots:
+        try:
+            if not refused_reason(root):
+                continue
+        except Exception:
+            continue
+        txt = ""
+        try:
+            dlg = root.locator('[role="dialog"]').first
+            if dlg.count():
+                txt = dlg.inner_text() or ""
+        except Exception:
+            txt = ""
+        if not txt:
+            try:
+                txt = root.inner_text("body") or ""
+            except Exception:
+                txt = ""
+        txt = " ".join(txt.replace("\u2019", "'").split())
+        return txt[:limit]
+    return ""
+
+
+def refusal_error(page, reason: str = "") -> "MuseFlowError":
+    """Refusal error that carries Meta's full dialog wording, not just a marker.
+
+    Which sentence Meta uses is diagnostic: "create a new account right now"
+    reads as a temporary/per-IP cap, while "based on the information you
+    provided" points at the domain/device/identity signals instead. Recording
+    the dialog text lets later runs tell those apart without a re-run.
+    """
+    reason = reason or page_refusal(page) or "unknown"
+    detail = f"Meta 拒绝建号（{reason}）"
+    body = refusal_body(page)
+    if body and body.lower() not in detail.lower():
+        detail += f" — 弹窗原文：{body}"
+    return MuseFlowError("landing", detail, "registration_disallowed")
+
+
 def frame_dump(page, limit: int = 10) -> str:
     """One-line fingerprint of every frame, for timeout diagnostics."""
     parts = []
@@ -402,8 +459,7 @@ def wait_frame(page, js: str, label: str, timeout: float = 180,
     while time.time() - t0 < timeout:
         reason = page_refusal(page)
         if reason:
-            raise MuseFlowError(
-                "landing", f"Meta 拒绝建号（{reason}）", "registration_disallowed")
+            raise refusal_error(page, reason)
         f = muse_frame(page)
         if f:
             try:
@@ -471,6 +527,8 @@ class FlowOptions:
     invite_mode: str = ""                # "" | pool | own_code_only
     redeem_code: str = ""                # explicit code to redeem (fission child)
     unique_ip: bool = False              # rotate shifter session until fresh IP
+    proxy: str = ""                      # upstream egress (socks5://host:port
+                                         # or http://user:pass@gateway:9101)
     keep_browser: bool = False
     ws_or_port: str | int = ""           # reuse an existing CDP endpoint
     otp_timeout_s: float = OTP_TIMEOUT_S
@@ -488,13 +546,19 @@ def register_muse_account(
     RegisterResult and releases the mailbox.
     """
     log = opts.log
-    tz, locale = GEO.get(opts.country.lower(), GEO["hk"])
-    url = build_url(MUSE_TARGET, opts.country)
+    tz = GEO.get(opts.country.lower(), GEO["hk"])
+    locale = UI_LOCALE
+    proxy = str(opts.proxy or "").strip()
+    url = target_url(MUSE_TARGET, opts.country, proxy)
     first, last, month, day, year = rand_identity()
     log(f"本次账号: {address} / {first} {last} / {month} {day}, {year}")
+    if proxy:
+        from proxy_bridge import proxy_log_label
+
+        log(f"出口: 上游代理 {proxy_log_label(proxy)}（直连 muse.ai，不经 Shifter）")
 
     with TempBrowser(country=opts.country, keep=opts.keep_browser,
-                     ws_or_port=opts.ws_or_port) as tb:
+                     ws_or_port=opts.ws_or_port, proxy=proxy) as tb:
         session_tag = tb.session_tag()
         return _run_in_browser(tb, session_tag, address, otp_fn, opts,
                                url, (first, last, month, day, year), tz, locale, log)
@@ -511,32 +575,47 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
     with sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp(tb.endpoint)
         ctx = browser.contexts[0]
-        page = next((p for p in ctx.pages if "shifter.io" in p.url), None)
-        if page is None:
+        direct = bool(str(opts.proxy or "").strip())
+        if direct:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        else:
+            page = next((p for p in ctx.pages if "shifter.io" in p.url), None)
+            if page is None:
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.set_default_timeout(60000)
+        cover = None
         if not tb.reused:  # local Chrome: apply fingerprint ourselves
-            apply_fp(page, tz, locale, log=log)
+            cover = apply_fp(page, tz, locale, log=log)
 
-        # 1. open the shifter proxy page
-        if "shifter.io" not in page.url:
+        # 1. open the target page (Shifter-wrapped, or muse.ai direct)
+        if url not in page.url and (direct or "shifter.io" not in page.url):
             log(f"打开 {url[:80]}…")
             page.goto(url, wait_until="domcontentloaded", timeout=90000)
             page.wait_for_timeout(3000)
         else:
             log(f"沿用当前页面: {page.url[:80]}")
+        # The pre-navigation hook never fires on a connect_over_cdp context
+        # (see browser.apply_fp_runtime), so re-apply to the loaded document —
+        # including any iframe the signup UI lives in.
+        if cover:
+            apply_fp_runtime(page, cover, log=log)
 
-        # 2. Turnstile gate → muse email form
-        if not handle_gate(page, timeout=180.0, log=log):
-            cdp_shot(page, SHOTS_DIR / "reg_fail_gate.png", log=log)
-            raise MuseFlowError("gate", "没进到登录表单（Turnstile/代理守门失败）", "captcha")
+        # 2. Turnstile gate → muse email form. Direct mode has no gate: muse.ai
+        # renders the email form inline in the top frame (probe-verified).
+        if not direct:
+            if not handle_gate(page, timeout=180.0, log=log):
+                cdp_shot(page, SHOTS_DIR / "reg_fail_gate.png", log=log)
+                raise MuseFlowError("gate", "没进到登录表单（Turnstile/代理守门失败）", "captcha")
 
-        # 3. record the egress IP (inside the shifter session)
+        # 3. record the egress IP (inside the browser session)
         exit_ip = ""
         info = get_exit_ip(page)
         if info and info.get("ip"):
             exit_ip = str(info.get("ip"))
             log(f"出口 IP: {info.get('ip')} / {info.get('city')} / {info.get('org')}")
+
+        if cover:  # the gate may have swapped in a fresh document/frame
+            apply_fp_runtime(page, cover, log=log)
 
         frame = wait_frame(page, EMAIL_JS, "email-form", 60, log=log)
 
@@ -617,8 +696,7 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
             if reason:
                 append_ledger(address, "failed")
                 cdp_shot(page, SHOTS_DIR / "reg_fail_refused.png", log=log)
-                raise MuseFlowError(
-                    "landing", f"Meta 拒绝建号（{reason}）", "registration_disallowed")
+                raise refusal_error(page, reason)
             try:
                 if not frame.evaluate(PROFILE_JS):  # profile page gone = accepted
                     break
@@ -646,11 +724,10 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
         if state == LANDING_BLOCKED:
             append_ledger(address, "failed")
             cdp_shot(page, SHOTS_DIR / "landing_blocked.png", log=log)
-            raise MuseFlowError(
-                "landing", "Meta 拒绝建号（You can't create a new account right now）",
-                "registration_disallowed")
+            raise refusal_error(page, "You can't create a new account right now")
         if state != LANDING_READY:
-            state2, txt2 = recheck_access(page, opts.country, log=log)
+            state2, txt2 = recheck_access(page, opts.country, log=log,
+                                          proxy=str(opts.proxy or "").strip())
             if state2 == "login":
                 append_ledger(address, "failed")
                 raise MuseFlowError("landing", "复核后是登录页 ⇒ 账号未建成", "provider")

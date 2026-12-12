@@ -47,26 +47,38 @@ PREFERRED_DOMAINS = (
 LOCAL_FALLBACK = PREFERRED_DOMAINS
 
 
-def _parse_mail_ts(value: Any) -> float:
+def _parse_mail_ts(value: Any) -> tuple[float, bool]:
+    """Parse a tinyhost ``date`` field into ``(epoch_seconds, tz_known)``.
+
+    tinyhost re-formats the sender's raw RFC2822 Date header to ISO-ish text and
+    DROPS the original offset. Meta stamps its signup mail in PST, so a mail
+    that arrived at 19:15 UTC is stored as ``2026-12-12T11:15:23`` — 8h behind.
+    Treating a naive value as UTC made every such mail look stale against the
+    ``since`` cutoff, so OTP polls timed out while the code sat in the mailbox.
+
+    ``tz_known`` is False for offset-less (and unparsable) values: callers must
+    only enforce a freshness cutoff when the timestamp is unambiguous.
+    """
     if value is None:
-        return 0.0
+        return 0.0, False
     if isinstance(value, (int, float)):
-        return float(value)
+        return float(value), True
     s = str(value).strip()
     if not s:
-        return 0.0
+        return 0.0, False
     try:
         if s.endswith("Z"):
             s = s[:-1] + "+00:00"
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+            # Local-time interpretation only for ordering; unusable for cutoffs.
+            return dt.replace(tzinfo=timezone.utc).timestamp(), False
+        return dt.timestamp(), True
     except Exception:
         try:
-            return time.mktime(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
+            return time.mktime(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")), False
         except Exception:
-            return 0.0
+            return 0.0, False
 
 
 class TinyhostSource:
@@ -186,8 +198,13 @@ class TinyhostSource:
                 if not isinstance(mail, dict):
                     continue
                 diag.message_scan_count += 1
-                ts = _parse_mail_ts(mail.get("date"))
-                if ts and ts < since:
+                ts, ts_tz_known = _parse_mail_ts(mail.get("date"))
+                # Only trust the freshness cutoff when the source timestamp
+                # carries an explicit offset (see _parse_mail_ts: tinyhost drops
+                # the sender's offset, so naive values can read up to ~14h old).
+                # Addresses are minted per-run, and used_codes dedupes repeats,
+                # so a naive-but-matching mail is still the right candidate.
+                if ts_tz_known and ts and ts < since:
                     continue
                 subject = str(mail.get("subject") or "")
                 blob = " ".join(

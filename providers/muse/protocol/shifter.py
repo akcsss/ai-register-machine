@@ -24,6 +24,16 @@ def build_url(target: str, country: str) -> str:
     return f"{SHIFTER_BASE}/browse?url={quote(target, safe='')}&country={quote(country)}"
 
 
+def target_url(target: str, country: str, proxy: str = "") -> str:
+    """Direct URL when an upstream egress proxy is set, else the Shifter wrap.
+
+    With a proxy the browser's own exit IP is the target egress, so Shifter's
+    `country=` (which never moved the IP anyway) buys nothing and its Turnstile
+    gate is one more failure surface.
+    """
+    return target if proxy else build_url(target, country)
+
+
 def host_of(url: str) -> str:
     try:
         return url.split("//", 1)[1].split("/", 1)[0]
@@ -357,9 +367,21 @@ def handle_gate(page, timeout: float = 180.0,
 
 
 def muse_frame(page):
-    """The muse.ai /service/ signup frame, if rendered."""
+    """The muse.ai signup funnel root.
+
+    Shifter mode: the muse `/service/` iframe the proxy renders.
+    Proxy mode: muse.ai is opened directly and the SPA keeps the top frame on
+    `muse.ai/` the whole time (url never changes), so the top frame IS the
+    funnel. Never fall back to Shifter's own top document.
+    """
     try:
-        return next((f for f in page.frames if "/service/" in f.url and "muse.ai" in f.url), None)
+        for f in page.frames:
+            if "/service/" in f.url and "muse.ai" in f.url:
+                return f
+        top = page.url or ""
+        if "shifter.io" not in top and "muse.ai" in top:
+            return page.main_frame
+        return None
     except Exception:
         return None
 

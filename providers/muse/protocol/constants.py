@@ -43,17 +43,28 @@ DEFAULT_COUNTRY = os.environ.get("MUSE_COUNTRY", "hk")
 
 # ---------------------------------------------------------------- fingerprints
 
-# country → (CDP timezone override, browser locale)
-GEO: dict[str, tuple[str, str]] = {
-    "hk": ("Asia/Hong_Kong", "zh-HK"),
-    "mo": ("Asia/Macau", "zh-MO"),
-    "tw": ("Asia/Taipei", "zh-TW"),
-    "jp": ("Asia/Tokyo", "ja-JP"),
-    "kr": ("Asia/Seoul", "ko-KR"),
-    "sg": ("Asia/Singapore", "en-SG"),
-    "us": ("America/New_York", "en-US"),
-    "uk": ("Europe/London", "en-GB"),
+# country → CDP timezone override (tracks the exit IP). The browser locale is
+# NOT the region's native language: every DOM probe and text matcher in this
+# provider is English-only (EMAIL_JS / CODE_JS / PROFILE_JS / BIRTHDAY_JS /
+# refusal_reason), while muse.ai localizes its UI from Accept-Language. A
+# zh-HK browser gets 「手機號碼或電郵地址」/「繼續」, the English selectors never
+# match, and the run dies at the first form (observed 2026-12-13:
+# `[email-form] 超时未出现`, page rendered 繁體中文). tz follows the exit region,
+# the UI stays English — a very common en-US-UI / HK-tz desktop.
+GEO: dict[str, str] = {
+    "hk": "Asia/Hong_Kong",
+    "mo": "Asia/Macau",
+    "tw": "Asia/Taipei",
+    "jp": "Asia/Tokyo",
+    "kr": "Asia/Seoul",
+    "sg": "Asia/Singapore",
+    "us": "America/New_York",
+    "uk": "Europe/London",
 }
+
+# UI/locale language presented to muse.ai. See the GEO comment above: the flow
+# is English-only, so this must stay English for any exit region.
+UI_LOCALE = os.environ.get("MUSE_UI_LOCALE", "").strip() or "en-US"
 
 FP_INIT = """
 Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
