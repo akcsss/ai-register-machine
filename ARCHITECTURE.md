@@ -171,6 +171,7 @@ Dead nodes are quarantined after `REGISTER_NODES_MAX_FAIL`. Runtime proxy/networ
 | **Grok production egress (pxed)** | **Clash mixed-port `127.0.0.1:7897`** via `run-register.sh` → `preflight-clash-nodes.sh` → `scripts/probe_clash_nodes.py` → `start-clash-for-grok.sh` |
 | Grok catalog egress (list\|auto) | monorepo `nodes.json` + L1∧L2 `preflight_nodes_for_register` (separate backend; not the pxed Grok default until L2 pool non-empty for `accounts.x.ai`) |
 | MiMo API key | `./register.sh mimo` → `providers/mimo/run-register.sh` |
+| muse.ai account | `./register.sh muse` → `register_core` Pipeline → `muse_adapter` (in-process, real Chrome CDP + Shifter web proxy + Gmail catch-all `muse_gmail`) |
 | Layered orchestration only | `./register.sh core` → `python -m register_core` |
 | CPA OpenAI inject (MiMo) | `providers/mimo/inject_cpa_openai.py` (local; never silent prod write) |
 

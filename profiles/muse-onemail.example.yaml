@@ -1,0 +1,55 @@
+# Live profile: muse.ai registration + one-mail catch-all OTP receiving.
+#
+# Auth channel: admin (x-admin-auth). one-mail's catch-all domains ingest
+# every prefix, so each run mints a UNIQUE random alias via the muse ledger
+# (rand_local_part: 1 letter + 9 alphanumerics) and reads codes via
+# /api/unified/verifcodes — no address passwords needed.
+#
+# Secrets stay in env, never in this file:
+#   export ONEMAIL_API_BASE="https://mail-api.mangoqwq.cc.cd"
+#   export ONEMAIL_ADMIN_KEY="<admin password>"            # x-admin-auth value
+#   export ONEMAIL_DOMAINS="dengyie.tech"                  # catch-all domain(s)
+#   export MUSE_COUNTRY="hk"                               # Shifter geo param
+#
+# Headed browser: needs a display or Xvfb. Serial only (--threads 1).
+
+apiVersion: register.v1
+kind: RegisterProfile
+metadata:
+  name: muse-onemail
+
+spec:
+  provider:
+    name: muse
+    options:
+      country: hk
+      otp_timeout_s: 180
+
+  count: 1
+
+  mailbox:
+    type: one_mail
+    options:
+      auth_mode: admin
+      # domains/admin_key/base_url all from ONEMAIL_* env (see header).
+
+  decode:
+    type: one_mail
+    options:
+      timeout_s: 180
+      poll_interval_s: 3
+
+  strategy:
+    fail_fast: false          # gate/OTP flakes are common; soft-fail and continue
+    egress:
+      mode: direct            # browser → shifter.io directly
+    mail_proxy: direct
+
+  verify:
+    enabled: false            # no API-key probe; landing==ready is the gate
+
+  sink:
+    path: providers/muse/output/pipeline.jsonl
+
+  secrets:
+    mode: prod

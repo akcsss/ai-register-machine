@@ -20,7 +20,7 @@ test:
 	$(PY) -m pytest -q
 
 test-unit:
-	$(PY) -m pytest -q tests/unit test_register_core_layers.py
+	$(PY) -m pytest -q tests/unit
 
 syntax:
 	bash -n register.sh
@@ -35,6 +35,8 @@ syntax:
 	bash -n providers/chatgpt/run-register.sh
 	bash -n providers/zai/run-register.sh
 	bash -n providers/zai/join-hub.sh
+	bash -n providers/muse/run-register.sh
+	bash -n providers/muse/smoke.sh
 	bash -n scripts/setup_simple.sh
 	bash -n scripts/doctor_secrets.sh
 	bash -n scripts/build_web_console.sh
@@ -51,7 +53,13 @@ syntax:
 	  providers/zai/protocol/flow.py providers/zai/protocol/mailbox.py \
 	  providers/zai/protocol/naming.py providers/zai/protocol/sliders.py \
 	  providers/zai/protocol/signup.py providers/zai/protocol/complete.py \
-	  providers/zai/protocol/hub.py tests/unit/test_zai_provider.py
+	  providers/zai/protocol/hub.py tests/unit/test_zai_provider.py \
+	  register_core/providers/muse_adapter.py \
+	  providers/muse/protocol/constants.py providers/muse/protocol/mailbox.py \
+	  providers/muse/protocol/browser.py providers/muse/protocol/shifter.py \
+	  providers/muse/protocol/landing.py providers/muse/protocol/invite.py \
+	  providers/muse/protocol/flow.py providers/muse/scripts/fission_loop.py \
+	  tests/unit/test_muse_provider.py
 doctor:
 	bash scripts/doctor_secrets.sh || test $$? -eq 2
 

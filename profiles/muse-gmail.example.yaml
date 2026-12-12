@@ -1,0 +1,43 @@
+# Example: muse.ai + Gmail catch-all (internal muse_gmail mailbox)
+#   python -m register_core run --profile profiles/muse-gmail.example.yaml -n 1
+#
+# Requires providers/muse/.env (GMAIL_USER / GMAIL_APP_PASSWORD /
+# MUSE_MAIL_DOMAIN). The browser rides the Shifter web proxy, so no Clash /
+# nodes.json egress is needed — country isolation is the `country=` param
+# (MUSE_COUNTRY, default hk). Headed browser: needs a display or Xvfb.
+#
+# Serial only (--threads 1): each attempt owns a real Chrome window.
+
+apiVersion: register.v1
+kind: RegisterProfile
+metadata:
+  name: muse-gmail
+
+spec:
+  provider:
+    name: muse
+    options:
+      country: hk
+      otp_timeout_s: 180
+
+  count: 1
+
+  # muse owns its mailbox internally (Gmail catch-all); the pipeline passes
+  # email_source=None and the adapter builds the muse_gmail source.
+  mailbox:
+    type: provider
+
+  strategy:
+    fail_fast: false          # gate/OTP flakes are common; soft-fail and continue
+    egress:
+      mode: direct            # browser → shifter.io directly
+    mail_proxy: direct
+
+  verify:
+    enabled: false            # no API-key probe; landing==ready is the gate
+
+  sink:
+    path: providers/muse/output/pipeline.jsonl
+
+  secrets:
+    mode: prod

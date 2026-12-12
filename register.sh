@@ -36,6 +36,7 @@ register.sh — multi-provider hub (ai-register-machine)
   ./register.sh zai [count]               Register chat.z.ai ZCode plan (slidex sliders + one-mail catch-all)
   ./register.sh zai-join <token-file> [label]  Operator: OAuth-join z.ai JWT into zcode-hub + pool verify
   ./register.sh outlook [count] [threads] Register Microsoft Outlook account (register_core Pipeline; gated)
+  ./register.sh muse [count]             Register muse.ai account (browser + Shifter + Gmail catch-all)
   ./register.sh core list                Layered framework: list providers/email
   ./register.sh core run -p mimo -n 1    Layered framework: pipeline run
   ./register.sh core run -p chatgpt -n 1 --email-source tinyhost
@@ -43,6 +44,7 @@ register.sh — multi-provider hub (ai-register-machine)
   ./register.sh smoke mimo               MiMo tinyhost + xiaomi page smoke
   ./register.sh smoke typesafe           typesafe tinyhost + console probe (LIVE=1 for n=1)
   ./register.sh smoke nace               nace reachability + static shape (LIVE=1 for n=1)
+  ./register.sh smoke muse               muse static shape + env check (MUSE_SMOKE_LIVE=1 for n=1)
   ./register.sh help
 
 Layers (register_core):
@@ -60,6 +62,8 @@ Env (shared):
   TYPESAFE_EMAIL_SOURCE     default tinyhost (magic-link needs full mail body)
   NACE_EMAIL_SOURCE         default hotmail (nace OTP needs a real inbox)
   NACE_INVITE_URL           referral invite (default adf5acm5)
+  MUSE_MAIL_DOMAIN / GMAIL_USER / GMAIL_APP_PASSWORD   muse catch-all mail (providers/muse/.env)
+  MUSE_COUNTRY              Shifter exit country (default hk)
   HEADLESS / HEADLESS_FLAG  browser mode
   OTP_RETRIES               MiMo temp-mail polls
 
@@ -353,6 +357,38 @@ case "$cmd" in
     fi
     exec bash "$ROOT/providers/nace/run-register.sh" "$COUNT"
     ;;
+  muse|muse-ai|muse.ai|museai)
+    COUNT="${1:-1}"
+    export COUNT
+    # In-process browser register (real Chrome over CDP + Shifter web proxy +
+    # Turnstile gate) for muse.ai. Mailbox is the internal muse_gmail source:
+    # a catch-all domain forwarded into one Gmail inbox (app password IMAP).
+    # Serial only — each attempt owns a real Chrome window; never fan out.
+    # MUSE_LEGACY=1 rolls back to providers/muse/run-register.sh.
+    if [[ "${MUSE_LEGACY:-0}" != "1" ]]; then
+      if [[ -d "$ROOT/.venv" && -x "$ROOT/.venv/bin/python" ]]; then
+        _PY="$ROOT/.venv/bin/python"
+      else
+        _PY="${PYTHON:-python3}"
+      fi
+      _ARGS=(
+        -m register_core run
+        --profile "$ROOT/profiles/muse-gmail.example.yaml"
+        -p muse
+        -n "$COUNT"
+        --threads 1
+        --timeout "${MUSE_TIMEOUT:-$(( COUNT * 900 + 300 ))}"
+      )
+      # n>1: gate/OTP flakes must not abort the whole batch.
+      if [[ "$COUNT" =~ ^[0-9]+$ ]] && (( COUNT > 1 )); then
+        _ARGS+=(--no-fail-fast)
+      fi
+      [[ -n "${MUSE_SINK:-}" ]] && _ARGS+=(--sink "$MUSE_SINK")
+      [[ -n "${REGISTER_EGRESS:-}" ]] && _ARGS+=(--egress "$REGISTER_EGRESS")
+      exec "$_PY" "${_ARGS[@]}"
+    fi
+    exec bash "$ROOT/providers/muse/run-register.sh" "$COUNT"
+    ;;
   outlook|microsoft|hotmail|msa)
     COUNT="${1:-1}"
     export COUNT
@@ -399,6 +435,9 @@ case "$cmd" in
         ;;
       nace|nace-ai|nace.ai|drex)
         exec bash "$ROOT/providers/nace/smoke.sh"
+        ;;
+      muse|muse-ai|muse.ai|museai)
+        exec bash "$ROOT/providers/muse/smoke.sh"
         ;;
       *)
         echo "unknown smoke target: $target" >&2

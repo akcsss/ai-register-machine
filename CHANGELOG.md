@@ -9,6 +9,19 @@ project versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **muse.ai provider（`providers/muse/`）**：in-process 浏览器注册（真实
+  Chrome CDP + patchright，每轮独立 profile），出口走 Shifter 免费网页代理
+  （`country=` 参数按轮隔离国家），Turnstile 守门拟人点击；邮箱为内置
+  `muse_gmail` EmailSource（catch-all 域转发 Gmail + 应用专用密码 IMAP，
+  UID SEARCH TO 精确匹配防串号）；资料页姓名+生日下拉回读校验；**收尾
+  Continue 必须点掉（waitlist ≠ 成功）**。邀请码 1 主号拉 30 子号裂变
+  （`scripts/fission_loop.py`，池文件锁）。secret：邀请 `own_code`（30 次）→
+  `invite_code`，否则 `none`（账号本体在 0600 artifact）。错误分类：
+  gate→`captcha` / OTP 超时→`mail_miss` / waitlist→`registration_disallowed` /
+  浏览器→`session`。this-run 硬规则：`validate_this_run` 要求
+  `session_tag` + email 一致 + `landing=="ready"`，无标记 ok=True 一律翻转
+  为 fatal。hub `./register.sh muse [count]`（`MUSE_LEGACY=1` 回滚旧
+  runner），smoke 静态检查 + `MUSE_SMOKE_LIVE=1` 实测 n=1。
 - **通用 Cloudflare 盾求解层 `register_core/cf_solver.py`**：接入 slidex
   打码站（captcha.run 兼容 v2 协议）新增的 `turnstile` / `cf_clearance`
   任务类型。`solve_turnstile_token()` 返回 token，
@@ -80,6 +93,22 @@ project versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **muse gate 永远点不过：Shifter Cookie 同意遮罩吃掉全部点击（2026-12-12
+  沙盒实测修复）**：验证弹层之下还有 `#shifter-cmp-backdrop`——1280×900、
+  z-index 2147483646、`pointer-events: auto` 的全屏遮罩；`elementFromPoint`
+  证明三次拟人点击全落在遮罩上，Turnstile 根本没被碰到。现在 gate 每轮先
+  `dismiss_cmp()` 点「全部允许」（回退「允许所选」/「拒绝」/关闭钮），再点
+  验证控件。同时确认真实控件不是 `challenges.cloudflare.com` iframe，而是
+  shadow-DOM 自定义元素 `<cap-widget>`（260×58，checkbox 在左缘约 30px）：
+  `captcha_rect` 改为 cap-widget 优先、CF iframe 次之、文本坐标最后兜底，
+  `try_turnstile_inframe()` 仅在页面确有 CF iframe 时启用。修复后 gate 11s
+  通过（此前 RUN2/RUN3 三次点击必超时）。
+- **muse OTP 永远匹配不到：sender_hint 与实际发件域不符（2026-12-12 实测
+  修复）**：muse.ai 是 Meta 产品，注册验证码由
+  `security@account.meta.com` 发出；`one_mail.poll_otp` 的 `sender_hint`
+  是硬过滤（发件人子串匹配），旧值 `"muse"` 让每封码都被跳过，必然 180s
+  `mail_miss`（实测 one-mail 里码就在，流程却超时）。改为
+  `sender_hint="account.meta.com"`，RUN5 正常收码并完成注册。
 - **grok CF 主动求解的 sitekey 抓取走错路径（2026-11-16 实测修正）**：
   真实 x.ai 注册页在浏览器 `innerHTML` 里的 RSC flight payload 是**转义**
   形态 `sitekey\":\"0x4…`（引号前带反斜杠），而旧主正则要求未转义引号，
