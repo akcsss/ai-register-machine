@@ -61,11 +61,22 @@ class TestDeviceClasses(unittest.TestCase):
             self.assertNotIn("Linux", ua)
             self.assertNotIn("SwiftShader", dev["renderer"])
 
-    def test_brands_name_a_branded_chrome(self) -> None:
-        # Chromium-only brand lists ("only Chromium") are a device tell.
+    def test_brands_match_the_real_chromium_binary(self) -> None:
+        # The host binary is open-source Chromium: its real low-entropy brands are
+        # a GREASE token + "Chromium". Claiming "Google Chrome" from a Chromium
+        # build is a UA-CH cross-check tell (probe: Not:A-Brand;v="8",
+        # Chromium;v="156").
         brands = [b["brand"] for b in client_hint_brands()]
-        self.assertIn("Google Chrome", brands)
         self.assertIn("Chromium", brands)
+        self.assertIn("Not:A-Brand", brands)
+        self.assertNotIn("Google Chrome", brands)
+        self.assertNotIn("Not_A Brand", brands)
+        meta = user_agent_metadata(DEVICE_CLASSES[0])
+        self.assertEqual(meta["brands"], client_hint_brands())
+        full = {b["brand"]: b["version"] for b in meta["fullVersionList"]}
+        self.assertEqual(full["Chromium"], meta["fullVersion"])
+        self.assertEqual(full["Not:A-Brand"], "8.0.0.0")
+        self.assertEqual(meta["bitness"], "64")
 
     def test_pick_is_random_over_class_set(self) -> None:
         rng = random.Random(0)
@@ -115,6 +126,16 @@ class TestDeviceClasses(unittest.TestCase):
         self.assertIn(f"const CORES = {dev['hardware_concurrency']};", js)
         self.assertIn(f"const MEMORY = {dev['device_memory']};", js)
         self.assertIn(f"const PLATFORM = '{dev['platform']}';", js)
+
+    def test_init_script_does_not_fabricate_chrome_runtime(self) -> None:
+        # A real open-source Chromium exposes window.chrome with only
+        # loadTimes/csi; injecting a fake chrome.runtime contradicts the
+        # "Chromium" brand (verified on the host build).
+        js = init_script(DEVICE_CLASSES[0], ["en-US"])
+        self.assertIn("if (!window.chrome) { window.chrome = {}; }", js)
+        # no `window.chrome.runtime = ...` assignment (the comment mentions it)
+        self.assertNotIn("window.chrome.runtime =", js)
+        self.assertNotIn("engine.runtime", js)
 
     def test_canvas_noise_is_per_run(self) -> None:
         # identical canvas bytes every run = one device to a site that clusters

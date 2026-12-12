@@ -32,9 +32,11 @@ from typing import Any
 # UA strings are reduced to the major ("Chrome/154.0.0.0"), but Sec-CH-UA-Full-
 # Version-List carries the *real* build — reporting "154.0.0.0" there is a
 # cross-check tell. Keep this in sync with `chromium --version` on the host;
-# MUSE_CHROME_VERSION overrides for a different build.
-CHROME_MAJOR = "154"
+# MUSE_CHROME_VERSION overrides for a different build. The major is derived from
+# that build (a host with 156.x must not claim brands 154 while its full version
+# list says 156 — that is the same cross-check tell in the other direction).
 CHROME_FULL_VERSION = os.environ.get("MUSE_CHROME_VERSION", "").strip() or "154.0.8037.57"
+CHROME_MAJOR = CHROME_FULL_VERSION.split(".")[0] or "154"
 
 DEVICE_CLASSES: tuple[dict[str, Any], ...] = (
     {
@@ -117,25 +119,40 @@ def user_agent(device: dict[str, Any]) -> str:
 
 
 def client_hint_brands() -> list[dict[str, str]]:
-    """Chrome 154's Sec-CH-UA brand order (Chromium-only branding is a tell)."""
+    """Sec-CH-UA brands of the browser that actually runs here.
+
+    The host binary is open-source **Chromium** (playwright/patchright ship
+    Chromium builds, not Google-branded Chrome). Its real low-entropy brands are
+    two entries — a GREASE token and "Chromium" — and *never* "Google Chrome"
+    (verified on this build: `Not:A-Brand;v="8"`, `Chromium;v="156"`).
+
+    Claiming a "Google Chrome" brand from a Chromium binary is exactly the
+    UA-CH cross-check tell the cover exists to eliminate: the browser's own
+    Sec-CH-UA-Full-Version-List would contradict the brand list we inject. The
+    one successful signup (2026-12-12) predates this override; every refused
+    attempt since carried the fabricated Google-branded list on every device
+    class and exit.
+    """
     return [
-        {"brand": "Google Chrome", "version": CHROME_MAJOR},
+        {"brand": "Not:A-Brand", "version": "8"},
         {"brand": "Chromium", "version": CHROME_MAJOR},
-        {"brand": "Not_A Brand", "version": "24"},
     ]
 
 
 def user_agent_metadata(device: dict[str, Any]) -> dict[str, Any]:
-    brands = client_hint_brands()
+    """CH metadata: real Chromium brand set + a coherent desktop OS claim."""
     return {
-        "brands": brands,
+        "brands": client_hint_brands(),
         "fullVersionList": [
-            {"brand": b["brand"], "version": CHROME_FULL_VERSION} for b in brands
+            {"brand": "Not:A-Brand", "version": "8.0.0.0"},
+            {"brand": "Chromium", "version": CHROME_FULL_VERSION},
         ],
         "fullVersion": CHROME_FULL_VERSION,
         "platform": device["ua_platform"],
         "platformVersion": "15.0.0" if device["ua_platform"] == "Windows" else "13.4.0",
         "architecture": "x86",
+        "bitness": "64",
+        "wow64": False,
         "model": "",
         "mobile": False,
     }
@@ -178,16 +195,11 @@ def init_script(device: dict[str, Any], langs: list[str],
   define(navigator, 'hardwareConcurrency', CORES);
   define(navigator, 'deviceMemory', MEMORY);
 
-  // chrome.runtime exists on any real branded Chrome build.
+  // Open-source Chromium exposes window.chrome with only loadTimes/csi and NO
+  // chrome.runtime (verified on this build). Faking runtime contradicts the
+  // "Chromium" brand in Sec-CH-UA — the same class of tell as claiming a
+  // Google-branded browser. Only ensure the chrome object itself exists.
   if (!window.chrome) { window.chrome = {}; }
-  try {
-    if (!window.chrome.runtime) {
-      window.chrome.runtime = {
-        connect: () => ({postMessage: () => {}, disconnect: () => {}, onMessage: {addListener: () => {}}}),
-        sendMessage: () => {}, id: undefined,
-      };
-    }
-  } catch (e) {}
 
   // SwiftShader under Xvfb is the loudest bot tell: report the device's own GPU.
   // Patch WebGL1 *and* WebGL2 — modern Chrome hands back a WebGL2 context for
