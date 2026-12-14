@@ -990,3 +990,33 @@ def test_otp_autosubmit_race_is_tolerated() -> None:
     assert "验证码已自动提交" in src
     assert "跳过验证码 Confirm" in src
     assert "auto_submitted" in src
+
+
+def test_age_verification_gate_is_detected_and_named() -> None:
+    """生日 Confirm 直接跳到 /access/verification 时必须报「年龄验证」。
+
+    回归（muse_live_us5.log）：拆分资料页点 Confirm 后页面直接进入
+    muse.ai/access/verification（OCR：Confirm your age / Upload ID photos /
+    Use a credit card / Instagram / Facebook），名字页根本不存在。旧代码在
+    已脱离的 frame 上烧掉 6×8s 定位超时，最后只报「Confirm 未启用」——
+    把「Meta 要身份验证」错报成「按钮没启用」。
+
+    所以：探针要能识别该页，等待循环要快速失败，报错措辞要能被 ops grep。
+    """
+    consts = (Path(__file__).resolve().parents[2]
+              / "providers/muse/protocol/constants.py").read_text(encoding="utf-8")
+    assert "AGE_VERIFY_JS" in consts
+    assert "Confirm your age" in consts
+    assert "Upload ID" in consts
+
+    src = (Path(__file__).resolve().parents[2]
+           / "providers/muse/protocol/flow.py").read_text(encoding="utf-8")
+    assert "AGE_VERIFY_JS" in src
+    assert "def page_age_verify(" in src
+    assert "def age_verify_error(" in src
+    assert "Meta 年龄验证网关" in src
+    # 等待循环 + 名字页前的两处快速失败
+    assert src.count("page_age_verify(page)") >= 3
+    assert src.count("raise age_verify_error(") >= 2
+    # 未知 kind 会被 normalize_error_kind 降级成 provider，不能自造 kind
+    assert "verification_required" not in src

@@ -105,6 +105,14 @@ BIRTHDAY_JS = """() => {
     const n = document.querySelectorAll('[aria-label="Month"], [aria-label="Day"], [aria-label="Year"]').length;
     return /(your birthday|birthday)/i.test(t) && n >= 2;
 }"""
+# Meta's identity/age gate: muse.ai/access/verification renders "Confirm your
+# age" with "Upload ID photos" / "Use a credit card" / social-profile options.
+# Seen on the VM-native US exit right after the birthday step (muse_live_us5);
+# no skip control, so the flow cannot proceed and must say why.
+AGE_VERIFY_JS = """() => {
+    const t = document.body ? document.body.innerText : '';
+    return /Confirm your age/i.test(t) && /(Upload ID|credit card)/i.test(t);
+}"""
 
 # Onboarding "continue" buttons — the last step MUST be clicked, otherwise the
 # server parks the account on the waitlist (battle rule; see README).

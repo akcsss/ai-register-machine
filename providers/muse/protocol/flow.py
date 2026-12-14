@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from providers.muse.protocol.constants import (
+    AGE_VERIFY_JS,
     BIRTHDAY_JS,
     CODE_JS,
     EMAIL_JS,
@@ -365,6 +366,8 @@ def wait_profile(page, timeout: float = 120.0, log: LogFn = _noop):
         reason = page_refusal(page)
         if reason:
             raise refusal_error(page, reason)
+        if page_age_verify(page):
+            raise age_verify_error("profile")
         f = muse_frame(page)
         if f:
             kind = ""
@@ -443,6 +446,46 @@ def refusal_body(page, limit: int = 240) -> str:
         txt = " ".join(txt.replace("\u2019", "'").split())
         return txt[:limit]
     return ""
+
+
+def page_age_verify(page) -> bool:
+    """True when Meta's "Confirm your age" identity gate is on screen.
+
+    That page (muse.ai/access/verification) has no skip control — it wants ID
+    photos, a credit card, or a linked Instagram/Facebook profile — so no
+    amount of clicking finishes the signup. Scanning every frame matches
+    `page_refusal`: the gate can render outside the muse /service/ frame.
+    """
+    roots = [page]
+    try:
+        roots.extend(list(page.frames))
+    except Exception:
+        pass
+    for root in roots:
+        try:
+            if root.evaluate(AGE_VERIFY_JS):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def age_verify_error(step: str = "profile") -> "MuseFlowError":
+    """Fail fast, with a greppable message, on Meta's age verification.
+
+    Oracle: muse_live_us5 — birthday Confirm hopped straight to
+    /access/verification (name page never appeared); the name fill burned 6×8s
+    on a detached frame and surfaced as the misleading "Confirm 未启用".
+
+    Kind stays `provider` (the documented bucket for profile/landing issues);
+    normalize_error_kind() downgrades anything unknown to it anyway, and the
+    exact wording is what ops needs to grep.
+    """
+    return MuseFlowError(
+        step,
+        "Meta 年龄验证网关（Confirm your age：需身份证件/信用卡/社交账号，无法自动通过）",
+        "provider",
+    )
 
 
 def refusal_error(page, reason: str = "") -> "MuseFlowError":
@@ -1008,6 +1051,12 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
                 cdp_shot(page, SHOTS_DIR / "reg_fail_name_form.png", log=log)
                 raise MuseFlowError("profile", str(e), "provider") from e
 
+        # Birthday Confirm can skip the name page entirely and land on Meta's
+        # age gate; checking here avoids six 8s locator timeouts on a frame
+        # that no longer carries any input (muse_live_us5).
+        if page_age_verify(page):
+            raise age_verify_error("profile")
+
         type_slow(page, frame.locator('input[aria-label="First name"]').first, first, log=log)
         type_slow(page, frame.locator('input[aria-label="Last name"]').first, last, log=log)
 
@@ -1025,6 +1074,11 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
         if not enabled:
             if not click_advance(frame, log=log):
                 cdp_shot(page, SHOTS_DIR / "reg_fail_profile.png", log=log)
+                if page_age_verify(page):
+                    # The name step never existed: birthday Confirm hopped to
+                    # /access/verification. Report the real gate, not the
+                    # misleading missing-button symptom (muse_live_us5).
+                    raise age_verify_error("profile")
                 raise MuseFlowError("profile", "Confirm 未启用", "provider")
             log("已点前进按钮（资料）")
         else:
