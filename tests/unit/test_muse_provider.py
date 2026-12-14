@@ -947,3 +947,21 @@ def test_fission_redeem_reason_from_log_line() -> None:
     line2 = "[10:00:02] [muse] [invite] 兑换指定码 ABC123: 成功"
     assert "失败" not in line2
 
+
+
+def test_code_input_locator_matches_code_js_scope() -> None:
+    """code 输入 locator 必须覆盖 CODE_JS 的全部分支。
+
+    回归：直连模式（无 Shifter iframe）下 OTP 输入框只带 placeholder，
+    旧 locator 只有 aria-label/inputMode 两支 → Locator.input_value 60s 超时
+    （muse_live_us3.log）。CODE_JS 探针三支（aria-label/placeholder/inputMode）
+    与 locator 口径必须一致。
+    """
+    src = (Path(__file__).resolve().parents[2]
+           / "providers/muse/protocol/flow.py").read_text(encoding="utf-8")
+    assert 'input[aria-label*="code" i]' in src
+    assert 'input[placeholder*="code" i]' in src
+    assert 'input[inputmode="numeric"]' in src
+    # locator 全败时的 JS 兜底（同一元素判定 + native setter）必须存在
+    assert "JS 兜底注入验证码" in src
+    assert "HTMLInputElement.prototype, 'value').set" in src

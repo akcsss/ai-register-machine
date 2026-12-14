@@ -904,9 +904,42 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
         except Exception as e:
             cdp_shot(page, SHOTS_DIR / "reg_fail_otp.png", log=log)
             raise MuseFlowError("otp", f"没收到验证码: {e}", "mail_miss") from e
-        cinp = frame.locator('input[aria-label*="code" i], input[inputmode="numeric"]').first
-        type_slow(page, cinp, code, log=log)
-        log(f"已填验证码 {code} -> {cinp.input_value()!r}")
+        # Same three matchers as CODE_JS (aria-label / placeholder / numeric
+        # inputMode). The old locator missed the placeholder branch, so direct
+        # mode (no Shifter iframe) hit "Locator.input_value: Timeout 60000ms"
+        # even though CODE_JS saw the form (muse_live_us3.log).
+        cinp = frame.locator(
+            'input[aria-label*="code" i], input[placeholder*="code" i], '
+            'input[inputmode="numeric"]'
+        ).first
+        filled = type_slow(page, cinp, code, log=log)
+        if not filled:
+            # JS fallback with the exact CODE_JS element test: native setter +
+            # input/dispatch so React picks it up; keeps one bad DOM from
+            # burning 3×60s of locator timeouts.
+            log("locator 三次未填中，JS 兜底注入验证码")
+            ok = frame.evaluate(
+                """(code) => {
+                    const el = [...document.querySelectorAll('input')].find(e =>
+                        e.getBoundingClientRect().width > 0 &&
+                        (/code/i.test(e.getAttribute('aria-label') || '') ||
+                         /code/i.test(e.placeholder || '') ||
+                         e.inputMode === 'numeric'));
+                    if (!el) return false;
+                    const setter = Object.getOwnPropertyDescriptor(
+                        window.HTMLInputElement.prototype, 'value').set;
+                    setter.call(el, code);
+                    el.dispatchEvent(new Event('input', {bubbles: true}));
+                    return el.value === code;
+                }""",
+                code,
+            )
+            if not ok:
+                cdp_shot(page, SHOTS_DIR / "reg_fail_code_input.png", log=log)
+                raise MuseFlowError("otp", "验证码输入框 locator 与 JS 兜底都未填中", "provider")
+            log(f"JS 兜底已填验证码 {code}")
+        else:
+            log(f"已填验证码 {code} -> {cinp.input_value()!r}")
         page.wait_for_timeout(800)
         frame.locator('button:has-text("Confirm")').first.click(force=True)
         log("已点 Confirm（验证码）")
