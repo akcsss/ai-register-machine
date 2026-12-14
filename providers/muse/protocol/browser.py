@@ -133,6 +133,11 @@ def chrome_argv(chrome: str, profile_dir: Path, port: int, locale: str,
         "--use-gl=angle",
         "--use-angle=swiftshader",
     ]
+    if os.geteuid() == 0:
+        # root has no setuid sandbox available (crbug.com/638180): without
+        # this flag Chrome exits rc=1 immediately ("Running as root without
+        # --no-sandbox is not supported") — seen on the UpCloud VM.
+        argv.append("--no-sandbox")
     if proxy:
         argv.append(f"--proxy-server={proxy}")
     argv.append("about:blank")
