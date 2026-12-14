@@ -1305,13 +1305,16 @@ def _submit_email(page, frame, log: LogFn = _noop) -> bool:
 
     btn = frame.get_by_role("button", name="Continue", exact=True).first
     try:
-        box = btn.bounding_box()
+        # Bounded: the default 60s locator timeout burned a full minute on
+        # slow tunnel egresses where Enter had already worked and only the
+        # form render lagged (muse_live_us7 / muse_live_uk3).
+        box = btn.bounding_box(timeout=8000)
         if box:
             log(f"回车没进验证码页，改点按钮 "
                 f"({box['x']+box['width']/2:.0f},{box['y']+box['height']/2:.0f})")
             page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         else:
-            btn.click(force=True)
+            btn.click(force=True, timeout=8000)
             log("没有坐标，直接 click(force)")
     except Exception as e:
         log(f"点 Continue 失败: {e}")
