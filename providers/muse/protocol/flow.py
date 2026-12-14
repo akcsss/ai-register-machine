@@ -201,6 +201,55 @@ def _otp_step_advanced(page, timeout_s: float = 10.0) -> bool:
         page.wait_for_timeout(500)
 
 
+def _code_confirm_clickable(frame) -> bool:
+    """True when the code step's Confirm actually exists and is enabled.
+
+    Right after the 6th digit the button flips to "Confirming…" (disabled);
+    clicking it then is a no-op at best. And once the step advanced, the
+    *profile* page carries an enabled "Confirm" too — callers must check
+    `_otp_step_advanced` first so this never submits an empty profile.
+    """
+    try:
+        btn = frame.locator('button:has-text("Confirm")').first
+        return bool(btn.count()) and btn.is_enabled()
+    except Exception:
+        return False
+
+
+def _confirm_code_step(page, frame, log: LogFn = _noop, timeout_s: float = 90.0) -> bool:
+    """Survive Meta's transient code-step bounce; True once the step advanced.
+
+    muse auto-submits the OTP on the 6th digit, but Meta can also bounce the
+    form back with "We couldn't complete your login. Try again." while keeping
+    the code filled (OCR of reg_fail_profile_form.png, muse_live_us6; the
+    Confirm button spent ~40s in "Confirming…" before reverting). The flow
+    used to sit in wait_profile for 120s and then blame a missing profile
+    page. Re-submit at most twice with a settle gap instead.
+    """
+    retries = 0
+    deadline = time.time() + timeout_s
+    # Settle first: the click that brought us here may still be in flight; a
+    # retry before the server flips the button would double-submit.
+    page.wait_for_timeout(1500)
+    while time.time() < deadline:
+        if _otp_step_advanced(page, timeout_s=0.0):
+            return True
+        if not _code_confirm_clickable(frame):
+            page.wait_for_timeout(1500)
+            continue
+        if retries >= 2:
+            page.wait_for_timeout(1500)
+            continue
+        retries += 1
+        log(f"验证码页仍可提交，重试 Confirm（第{retries}次；Meta 提示 Try again）")
+        try:
+            frame.locator('button:has-text("Confirm")').first.click(force=True)
+        except Exception as e:
+            log(f"验证码 Confirm 重试点击失败: {e}")
+        page.wait_for_timeout(2500)
+    return _otp_step_advanced(page, timeout_s=0.0)
+
+
 def continue_disabled(frame) -> bool:
     try:
         btn = frame.get_by_role("button", name="Continue", exact=True).first
@@ -1025,10 +1074,23 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
             log(f"已填验证码 {code} -> {cinp.input_value(timeout=3000)!r}")
         if auto_submitted:
             log("跳过验证码 Confirm（已自动提交）")
-        else:
+        elif _otp_step_advanced(page, timeout_s=0.0):
+            log("验证码已自动提交（表单已离开），跳过 Confirm")
+        elif _code_confirm_clickable(frame):
             page.wait_for_timeout(800)
             frame.locator('button:has-text("Confirm")').first.click(force=True)
             log("已点 Confirm（验证码）")
+        else:
+            # The 6th digit already submitted; clicking "Confirming…" is a
+            # no-op and the disabled button is not evidence of failure.
+            log("验证码 Confirm 已禁用（自动提交/提交中），跳过点击")
+
+        # Meta can bounce the code step back with "Try again" while keeping the
+        # code filled — resubmit (bounded) instead of sitting 120s in
+        # wait_profile and reporting a missing profile page (muse_live_us6).
+        if not _otp_step_advanced(page, timeout_s=0.0):
+            if _confirm_code_step(page, frame, log=log):
+                log("验证码步骤提交成功（重试后前进）")
 
         # 6. profile — Meta A/B-splits this into one page (name + birthday) or
         # two (birthday-only → name). wait_profile accepts both shapes.

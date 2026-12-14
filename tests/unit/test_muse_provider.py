@@ -1020,3 +1020,29 @@ def test_age_verification_gate_is_detected_and_named() -> None:
     assert src.count("raise age_verify_error(") >= 2
     # 未知 kind 会被 normalize_error_kind 降级成 provider，不能自造 kind
     assert "verification_required" not in src
+
+
+def test_code_step_bounce_is_resubmitted_without_double_submit() -> None:
+    """Meta 会用「We couldn't complete your login. Try again.」把验证码步退回。
+
+    回归（muse_live_us6.log + reg_fail_profile_form.png OCR）：验证码 898410
+    填对了、页面出现过 `Confirming…(disabled)`，之后却退回可用的验证码表单并
+    显示 "We couldn't complete your login. Try again."；旧代码在已禁用的
+    Confirm 上 force 点击（无意义），再在 wait_profile 干等 120s，最后
+    报「[profile-form] 超时未出现」。
+
+    正确行为：先认「表单已离开/按钮已禁用」为提交中，不要盲点；表单退回
+    可点时按 Meta 的提示有界重试。
+    """
+    src = (Path(__file__).resolve().parents[2]
+           / "providers/muse/protocol/flow.py").read_text(encoding="utf-8")
+    assert "def _code_confirm_clickable(" in src
+    assert "def _confirm_code_step(" in src
+    assert "验证码 Confirm 已禁用" in src
+    assert "Meta 提示 Try again" in src
+    # 有界重试：最多 2 次 + 首次落点前先 settle（避免双提交）
+    assert "if retries >= 2:" in src
+    assert "page.wait_for_timeout(1500)" in src
+    assert "验证码步骤提交成功（重试后前进）" in src
+    # 先判定页面是否已前进，再判断按钮可用（profile 页也有同名 Confirm）
+    assert "elif _otp_step_advanced(page, timeout_s=0.0):" in src
