@@ -39,6 +39,12 @@ ENV_MAIL_PASSWORD = "GMAIL_APP_PASSWORD"
 ENV_MAIL_DOMAIN = "MUSE_MAIL_DOMAIN"  # fallback: MAIL_DOMAIN (toolkit compat)
 ENV_IMAP_PROXY = "IMAP_HTTP_PROXY"
 
+# Self-hosted cloudflare_temp_email Worker (muse toolkit mail_watch.py style).
+ENV_CF_MAIL_URL = "CF_MAIL_URL"
+ENV_CF_MAIL_ADMIN = "CF_MAIL_ADMIN_PASSWORD"
+ENV_CF_MAIL_AUTH = "CF_MAIL_CUSTOM_AUTH"
+ENV_CF_MAIL_CREATE = "CF_MAIL_CREATE_ADDRESS"
+
 DEFAULT_COUNTRY = os.environ.get("MUSE_COUNTRY", "hk")
 
 # ---------------------------------------------------------------- fingerprints

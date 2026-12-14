@@ -103,6 +103,16 @@ def chrome_argv(chrome: str, profile_dir: Path, port: int, locale: str,
     `proxy` is the credential-free value from `resolve_egress` (the local auth
     bridge when the upstream needs credentials).
     """
+    # Chrome ≥124 ships a post-quantum hybrid key share (X25519MLKEM768) by
+    # default, inflating the ClientHello to ~1.2KB. MTU-limited tunnel bridges
+    # (pigeonw / teleapisub) drop that record, so Chrome's TLS dies with
+    # ERR_CONNECTION_CLOSED while curl (no PQ share) still answers 200.
+    # MUSE_EXTRA_DISABLE_FEATURES lets a probe switch the share off.
+    disable_features = ["IsolateOrigins", "site-per-process"]
+    extra = os.environ.get("MUSE_EXTRA_DISABLE_FEATURES", "").strip()
+    if extra:
+        disable_features += [f.strip() for f in extra.split(",") if f.strip()]
+
     argv = [
         chrome,
         f"--user-data-dir={profile_dir.resolve()}",
@@ -113,7 +123,7 @@ def chrome_argv(chrome: str, profile_dir: Path, port: int, locale: str,
         "--window-size=1280,900",
         f"--lang={locale}",
         "--disable-blink-features=AutomationControlled",
-        "--disable-features=IsolateOrigins,site-per-process",
+        f"--disable-features={','.join(disable_features)}",
         # Headless-hosted displays (Xvfb) + VM GPUs often land on Chrome's GPU
         # blocklist → WebGL context fails → Turnstile scores the env as a bot
         # and cycles the checkbox forever. Force software GL + unblock so

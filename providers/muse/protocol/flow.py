@@ -431,6 +431,269 @@ def refusal_error(page, reason: str = "") -> "MuseFlowError":
     return MuseFlowError("landing", detail, "registration_disallowed")
 
 
+def _find_frame(fr, pred):
+    """Depth-first search over child frames (patchright's page.frames list
+    misses cross-process OOPIFs, so walk child_frames instead)."""
+    try:
+        if pred(fr):
+            return fr
+    except Exception:
+        pass
+    for child in list(fr.child_frames):
+        found = _find_frame(child, pred)
+        if found is not None:
+            return found
+    return None
+
+
+def _await_checkpoint(page, log: LogFn = _noop, timeout_s: float = 90.0) -> bool:
+    """Wait (bounded) until the Meta checkpoint is visible or we're back on muse.
+
+    Returns True when "Confirm you're human" is on screen, False when the
+    OIDC round-trip already landed on muse.ai (no checkpoint this time).
+    """
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            text = page.evaluate("document.body ? document.body.innerText : ''") or ""
+        except Exception:
+            text = ""
+        if "confirm you" in text.lower():
+            log("[muse] 检查点页面已渲染")
+            return True
+        try:
+            url = page.url
+        except Exception:
+            url = ""
+        if "muse.ai" in url and "auth.meta.com" not in url:
+            log("[muse] OIDC 已回到 muse.ai，未出现检查点")
+            return False
+        page.wait_for_timeout(2000)
+    log("[muse] 等待检查点超时（视为无检查点）")
+    return False
+
+
+# Checkbox locators tried inside every reCAPTCHA frame. #recaptcha-anchor is
+# the canonical one; the others cover layouts where the visible box is wrapped.
+_CHECKBOX_SELECTORS = (
+    "#recaptcha-anchor",
+    ".recaptcha-checkbox",
+    "label#recaptcha-anchor-label",
+    "div[role=checkbox]",
+)
+
+
+def handle_meta_checkpoint(page, log: LogFn = _noop, timeout_s: float = 120.0) -> bool:
+    """Clear Meta's post-signup 'Confirm you're human' checkpoint, bounded.
+
+    Fresh accounts (especially from datacenter egress) get a reCAPTCHA
+    checkpoint before the OIDC session completes. Aborting the run on it is
+    worse than trying once: we click the checkbox, wait for the token to be
+    injected, then click Continue. If Google escalates to the image grid we
+    stop and report — solving grids automatically is out of scope.
+    Returns True when no checkpoint is present or it was cleared.
+    """
+    try:
+        text = page.evaluate("document.body ? document.body.innerText : ''") or ""
+    except Exception:
+        return True
+    if "confirm you" not in text.lower():
+        # one short settle window: the checkpoint can render a few seconds
+        # after the profile step even when _await_checkpoint missed it.
+        try:
+            page.wait_for_timeout(6000)
+            text = page.evaluate("document.body ? document.body.innerText : ''") or ""
+        except Exception:
+            text = ""
+        if "confirm you" not in text.lower():
+            return True
+
+    log("[muse] 检测到 Meta 检查点（Confirm you're human）")
+
+    def _anchor():
+        return _find_frame(page.main_frame,
+                           lambda f: "recaptcha/api2/anchor" in f.url)
+
+    def _bframe():
+        return _find_frame(page.main_frame,
+                           lambda f: "recaptcha/api2/bframe" in f.url)
+
+    def _token() -> str:
+        sel = ('(document.querySelector(\'textarea[name="g-recaptcha-response"],'
+               ' #g-recaptcha-response\')||{}).value || \'\')')
+        for fr in [page.main_frame, _anchor()]:
+            if fr is None:
+                continue
+            try:
+                tok = fr.evaluate(sel) or ""
+            except Exception:
+                tok = ""
+            if tok:
+                return tok
+        return ""
+
+    # The widget is typically already injected on auth.meta.com checkpoints
+    # (anchor frame present before any click), while muse-embedded checkpoints
+    # need one Continue click to inject it. So this click is best-effort only:
+    # a disabled/covered Continue must not abort the run.
+    try:
+        page.locator("button:has-text('Continue')").first.click(force=True, timeout=3000)
+        log("[muse] 已点检查点 Continue（注入 reCAPTCHA 控件）")
+    except Exception as exc:
+        log(f"[muse] 检查点 Continue 首次点击异常: {type(exc).__name__}（不致命）")
+
+    deadline = time.time() + timeout_s
+
+    # Wait (bounded) for the anchor frame to actually appear.
+    anchor = None
+    while time.time() < deadline and anchor is None:
+        page.wait_for_timeout(1000)
+        anchor = _anchor()
+    if anchor is None:
+        log("[muse] 检查点未注入 reCAPTCHA anchor 帧")
+        cdp_shot(page, SHOTS_DIR / "checkpoint_unsolved.png", log=log)
+        return False
+
+    # Click the "I'm not a robot" checkbox. The checkbox may live in the
+    # anchor frame itself or in a frame nested under it (fbsbx -> anchor);
+    # scanning every reCAPTCHA frame covers both. The anchor frame URL shows
+    # up before its DOM is loaded, so the scan is retried until the element
+    # actually exists — but a successful click happens exactly once (a second
+    # click would toggle the box back off).
+    def _frame_origin(fr):
+        """Absolute page offset of a frame's viewport (sum the iframe chain)."""
+        x = y = 0.0
+        cur = fr
+        while True:
+            try:
+                fb = cur.frame_element().bounding_box()
+            except Exception:
+                fb = None
+            if not fb:
+                break
+            x += fb["x"]
+            y += fb["y"]
+            parent = cur.parent_frame
+            if parent is None:
+                break
+            cur = parent
+        return x, y
+
+    def _diag_anchor():
+        for fr in list(page.frames):
+            try:
+                url = fr.url or ""
+                txt = (fr.inner_text("body") or "")[:100].replace("\n", " ")
+                html = fr.evaluate("document.body ? document.body.innerHTML : ''") or ""
+                if "recaptcha" not in url.lower() and "recaptcha" not in html.lower():
+                    continue
+                counts = {}
+                for sel in _CHECKBOX_SELECTORS:
+                    try:
+                        counts[sel] = fr.locator(sel).count()
+                    except Exception:
+                        counts[sel] = -1
+                log(f"[muse] 诊断帧 {url[:50]} counts={counts} "
+                    f"text={txt!r} html={html[:300]!r}")
+            except Exception as exc:
+                log(f"[muse] 诊断帧异常: {type(exc).__name__}")
+
+    def _click_checkbox() -> str:
+        """'clicked' | 'found' | 'absent'.
+
+        'absent' means the reCAPTCHA frame URL exists but the checkbox DOM
+        hasn't loaded yet — retry later. 'found' means the element exists but
+        both click paths failed — retrying risks toggling, so stop.
+        """
+        found_any = False
+        for fr in list(page.frames):
+            try:
+                counts = {}
+                for sel in _CHECKBOX_SELECTORS:
+                    try:
+                        counts[sel] = fr.locator(sel).count()
+                    except Exception:
+                        counts[sel] = -1
+                if not any(c > 0 for c in counts.values()):
+                    continue
+                found_any = True
+                log(f"[muse] 勾选框帧 {(fr.url or '')[:50]} counts={counts}")
+            except Exception:
+                continue
+            for sel in _CHECKBOX_SELECTORS:
+                try:
+                    el = fr.locator(sel).first
+                    if el.count() == 0:
+                        continue
+                except Exception:
+                    continue
+                try:
+                    el.click(force=True, timeout=4000)
+                    log(f"[muse] 已点检查点勾选框（{sel}）")
+                    return "clicked"
+                except Exception as exc:
+                    log(f"[muse] 勾选框 force 点击异常（{sel}）: {type(exc).__name__}")
+                try:
+                    box = el.bounding_box()
+                    ox, oy = _frame_origin(fr)
+                    if box:
+                        page.mouse.click(ox + box["x"] + box["width"] / 2,
+                                         oy + box["y"] + box["height"] / 2)
+                        log(f"[muse] 已点检查点勾选框（{sel} 坐标兜底）")
+                        return "clicked"
+                except Exception as exc2:
+                    log(f"[muse] 勾选框坐标点击异常（{sel}）: {type(exc2).__name__}")
+        return "found" if found_any else "absent"
+
+    attempted = False
+    absent_rounds = 0
+
+    while time.time() < deadline:
+        page.wait_for_timeout(1500)
+
+        token = _token()
+        if token:
+            log("[muse] 检查点已通过（token 已填充）")
+            try:
+                page.locator("button:has-text('Continue')").first.click(force=True, timeout=5000)
+                log("[muse] 已点检查点 Continue")
+            except Exception as exc:
+                log(f"[muse] 检查点 Continue 点击异常: {type(exc).__name__}")
+            page.wait_for_timeout(3000)
+            return True
+
+        if not attempted:
+            res = _click_checkbox()
+            if res == "clicked":
+                attempted = True
+            elif res == "found":
+                # Element exists but the click didn't register (disabled/
+                # overlay); a second click could toggle the box, so stop.
+                attempted = True
+                log("[muse] 勾选框已找到但点击未生效，停止重复点击")
+            else:
+                absent_rounds += 1
+                if absent_rounds in (3, 10, 20):
+                    _diag_anchor()
+
+        bframe = _bframe()
+        if bframe is not None:
+            try:
+                ct = bframe.evaluate("document.body ? document.body.innerText : ''") or ""
+            except Exception:
+                ct = ""
+            low = ct.lower()
+            if any(w in low for w in ("select all", "click verify",
+                                      "press and hold", "images with")):
+                log(f"[muse] 检查点升级为图像挑战，放弃自动求解（bframe 文本: {ct[:160]!r}）")
+                cdp_shot(page, SHOTS_DIR / "checkpoint_image_challenge.png", log=log)
+                return False
+
+    log("[muse] 检查点未在时限内通过")
+    cdp_shot(page, SHOTS_DIR / "checkpoint_unsolved.png", log=log)
+    return False
+
+
 def frame_dump(page, limit: int = 10) -> str:
     """One-line fingerprint of every frame, for timeout diagnostics."""
     parts = []
@@ -585,7 +848,13 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
         page.set_default_timeout(60000)
         cover = None
         if not tb.reused:  # local Chrome: apply fingerprint ourselves
-            cover = apply_fp(page, tz, locale, log=log)
+            # MUSE_FP=0 disables the whole cover layer (JS init-script patch +
+            # CDP tz/locale/UA overrides) — a control arm for A/B testing the
+            # anti-abuse signal. Default on.
+            if os.environ.get("MUSE_FP", "1").strip() not in ("0", "false", "False", "off"):
+                cover = apply_fp(page, tz, locale, log=log)
+            else:
+                log("[muse] MUSE_FP=0：跳过指纹覆盖层（对照组）")
 
         # 1. open the target page (Shifter-wrapped, or muse.ai direct)
         if url not in page.url and (direct or "shifter.io" not in page.url):
@@ -703,9 +972,24 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
             except Exception:
                 break
 
-        # 7. onboarding tail: the final Continue MUST be consumed
-        page.wait_for_timeout(5000)
-        finish_onboarding(page, timeout=180.0, log=log)
+        # 7. onboarding tail + Meta checkpoint. The final Continue on the
+        # landing page is what triggers Meta's post-signup checkpoint
+        # (verified live: sampling before that click reads "no checkpoint",
+        # then "Confirm you're human" appears right after the landing Continue
+        # is consumed). So drive both in a loop until the landing settles:
+        # consume the boarding tail, clear whatever checkpoint it revealed,
+        # repeat. Bounded so a stuck page fails instead of spinning.
+        for _ in range(4):
+            finish_onboarding(page, timeout=90.0, max_clicks=4, log=log)
+            state, _txt = classify_landing(page)
+            if state in (LANDING_READY, LANDING_WAITLIST, LANDING_SETUP,
+                         LANDING_BLOCKED):
+                break
+            if not handle_meta_checkpoint(page, log=log):
+                append_ledger(address, "failed")
+                raise MuseFlowError(
+                    "checkpoint", "Meta 新号检查点（reCAPTCHA）未通过", "checkpoint_unsolved")
+            page.wait_for_timeout(3000)
         ensure_landed(page, timeout=150.0, log=log)
         finish_onboarding(page, timeout=60.0, log=log)
 

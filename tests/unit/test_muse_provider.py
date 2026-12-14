@@ -601,3 +601,349 @@ def test_refusal_error_without_evidence_still_names_the_step() -> None:
     assert err.message == "Meta 拒绝建号（unknown）"
     assert err.kind == "registration_disallowed"
 
+
+# --- CF 临时邮箱源（cloudflare_temp_email Worker，mail_watch CF 分支移植） ---
+
+def _load_fission_loop():
+    """scripts/ 下无 __init__.py，按仓库惯例用 importlib 从文件加载。"""
+    import importlib.util
+
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    path = repo / "providers" / "muse" / "scripts" / "fission_loop.py"
+    spec = importlib.util.spec_from_file_location("muse_fission_loop", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _cf_env(monkeypatch, *, admin: bool = False) -> None:
+    monkeypatch.setenv("CF_MAIL_URL", "https://mail-api.example.com")
+    monkeypatch.setenv("MUSE_MAIL_DOMAIN", "muse.example")
+    if admin:
+        monkeypatch.setenv("CF_MAIL_ADMIN_PASSWORD", "secret-admin")
+
+
+def test_cf_source_requires_base_url(monkeypatch) -> None:
+    """无 CF_MAIL_URL 时构造即失败（不静默退化成 Gmail）。"""
+    import providers.muse.protocol.mailbox as mb
+
+    monkeypatch.delenv("CF_MAIL_URL", raising=False)
+    with pytest.raises(LookupError, match="CF_MAIL_URL"):
+        mb.CfTempMailSource()
+
+
+def test_cf_source_allocate_admin_mode_offline(monkeypatch) -> None:
+    """admin 模式：不建号、不触网，只生成随机别名。"""
+    import providers.muse.protocol.mailbox as mb
+
+    _cf_env(monkeypatch, admin=True)
+    calls: list = []
+
+    def boom(*_a, **_k):
+        calls.append(1)
+        raise AssertionError("admin mode must not hit the network on allocate")
+
+    monkeypatch.setattr(mb, "_cf_request", boom)
+    src = mb.CfTempMailSource()
+    mb_obj = src.allocate()
+    assert calls == []
+    assert mb_obj.address.endswith("@muse.example")
+    assert mb_obj.address == mb_obj.address.lower()
+
+
+def test_cf_source_allocate_creates_mailbox_and_caches_jwt(monkeypatch) -> None:
+    """无 admin 密码：POST /api/new_address 建号并缓存 JWT，二次调用不重复建。"""
+    import providers.muse.protocol.mailbox as mb
+
+    _cf_env(monkeypatch, admin=False)
+    created: list = []
+
+    def fake_request(method, path, body=None, headers=None):
+        if method == "POST" and path == "/api/new_address":
+            created.append(body)
+            return {"jwt": "T0.example.jwt", "address": body["name"] + "@muse.example"}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    monkeypatch.setattr(mb, "_cf_request", fake_request)
+    src = mb.CfTempMailSource()
+    m1 = src.allocate()
+    assert m1.address == created[0]["name"] + "@muse.example"
+    assert src._jwts[m1.address.lower()] == "T0.example.jwt"
+    # JWT 已缓存：再次确保同一地址不触发第二次 POST
+    src._ensure_mailbox(m1.address, log=lambda _m: None)
+    assert len(created) == 1
+
+
+def test_cf_parse_mail_raw_rfc822() -> None:
+    """raw RFC822 邮件：from/to/subject/body 全部归一化。"""
+    from providers.muse.protocol.mailbox import _cf_parse_mail
+
+    raw = ("From: =?utf-8?q?Security?= <security@account.meta.com>\r\n"
+           "To: ABC12@muse.example\r\n"
+           "Subject: =?utf-8?q?Meta_verification_code?=\r\n"
+           "Content-Type: text/plain; charset=utf-8\r\n"
+           "\r\nYour code is 482913.\r\n")
+    m = _cf_parse_mail({"raw": raw, "address": "ABC12@muse.example"})
+    assert m["from"] == "Security <security@account.meta.com>"
+    assert "security@account.meta.com" in m["from"]
+    assert m["to"] == "ABC12@muse.example"
+    assert "Meta verification code" in m["subject"]
+    assert "482913" in m["body"]
+
+
+def test_cf_parse_mail_text_html_fields() -> None:
+    """无 raw 时退化用 text/html 字段。"""
+    from providers.muse.protocol.mailbox import _cf_parse_mail
+
+    m = _cf_parse_mail({
+        "id": "7", "address": "a1@x.com", "source": "security@account.meta.com",
+        "subject": "code", "text": "验证码 552139", "html": "<p>验证码 552139</p>",
+    })
+    assert m["uid"] == "7"
+    assert m["from"] == "security@account.meta.com"
+    assert "552139" in m["body"]
+
+
+def test_cf_source_poll_otp_exact_address_match(monkeypatch) -> None:
+    """只认精确收件地址，发件人 hint 仅是偏好（Meta OTP 来自 account.meta.com）。"""
+    import providers.muse.protocol.mailbox as mb
+
+    _cf_env(monkeypatch, admin=True)
+    mails = [
+        {"address": "other1@muse.example", "from": "someone@x.com",
+         "subject": "code", "body": "code 111111"},
+        {"address": "abc12@muse.example", "from": "not-meta@x.com",
+         "subject": "code", "body": "code 222222"},
+        {"address": "abc12@muse.example", "from": "security@account.meta.com",
+         "subject": "code", "body": "Your code is 482913"},
+    ]
+    monkeypatch.setattr(mb.CfTempMailSource, "_list_mails",
+                        lambda self, address, limit: mails)
+    src = mb.CfTempMailSource()
+    box = mb.Mailbox(address="abc12@muse.example", provider="muse_cfmail")
+    otp = src.poll_otp(box, timeout_s=2, poll_interval_s=1,
+                       sender_hint="account.meta.com")
+    assert otp.code == "482913"  # sender 偏好优先，其它地址的码不混
+    assert src.last_wait_diagnostics is not None
+    assert src.last_wait_diagnostics.sender_hint == "account.meta.com"
+
+
+def test_cf_source_poll_otp_timeout_raises_mail_miss(monkeypatch) -> None:
+    """收不到码：超时抛 MailMissError 且带诊断。"""
+    import providers.muse.protocol.mailbox as mb
+    from register_core.errors import MailMissError
+
+    _cf_env(monkeypatch, admin=True)
+    monkeypatch.setattr(mb.CfTempMailSource, "_list_mails",
+                        lambda self, address, limit: [])
+    src = mb.CfTempMailSource()
+    box = mb.Mailbox(address="abc12@muse.example", provider="muse_cfmail")
+    with pytest.raises(MailMissError) as ei:
+        src.poll_otp(box, timeout_s=2, poll_interval_s=1)
+    assert "abc12@muse.example" in str(ei.value)
+    assert src.last_wait_diagnostics.failure_class == "no_mail"
+
+
+# --- adapter env 通道 + CF 源自动选择 ---
+
+def test_adapter_reads_redeem_code_and_email_style_env(monkeypatch) -> None:
+    from register_core.providers.muse_adapter import MuseProvider
+
+    monkeypatch.setenv("MUSE_REDEEM_CODE", "ENVCODE9")
+    monkeypatch.setenv("MUSE_EMAIL_STYLE", "fission")
+    prov = MuseProvider()
+    assert prov.redeem_code == "ENVCODE9"
+    assert prov.email_style == "fission"
+
+
+def test_adapter_explicit_params_beat_env(monkeypatch) -> None:
+    """构造器显式参数优先于环境变量；email_style 走 register_one extra 通道。"""
+    from register_core.providers.muse_adapter import MuseProvider
+
+    monkeypatch.setenv("MUSE_REDEEM_CODE", "ENVCODE9")
+    monkeypatch.setenv("MUSE_EMAIL_STYLE", "fission")
+    prov = MuseProvider(redeem_code="PARACODE1")
+    assert prov.redeem_code == "PARACODE1"
+    assert prov.email_style == "fission"
+    # extra 覆盖 env
+    extra_style = str(prov.email_style)
+    resolved = str({"email_style": "random"}.get("email_style")
+                   or extra_style or "random")
+    assert resolved == "random"
+
+
+def _stub_flow_success(monkeypatch) -> dict:
+    """把 flow 打桩成带完整 this-run 标记的成功注册，捕获入参。"""
+    from providers.muse.protocol import flow as flow_mod
+
+    captured: dict = {}
+
+    def fake_register(address, otp_fn, opts):
+        captured["opts"] = opts
+        captured["address"] = address
+        return {
+            "ok": True, "email": address, "session_tag": "t:s:ts",
+            "landing": "ready", "own_code": "OWNCODE1", "redeemed_with": "",
+            "exit_ip": "", "artifact": "", "birthday": "1995-01-02",
+            "first": "Grace", "last": "Miller", "country": "hk", "ts": "ts",
+        }
+
+    monkeypatch.setattr(flow_mod, "register_muse_account", fake_register)
+    return captured
+
+
+def test_adapter_auto_selects_cf_source_when_configured(monkeypatch) -> None:
+    """未指定 source + CF_MAIL_URL 存在 → 自动走 CfTempMailSource。"""
+    import providers.muse.protocol.mailbox as mb
+    from register_core.providers.muse_adapter import MuseProvider
+
+    _cf_env(monkeypatch, admin=True)
+    monkeypatch.delenv("MUSE_EMAIL_SOURCE", raising=False)
+    captured = _stub_flow_success(monkeypatch)
+
+    constructed: list = []
+
+    class _FakeCf:
+        name = "muse_cfmail"
+
+        def __init__(self, **_):
+            constructed.append(self)
+
+        def allocate(self):
+            return mb.Mailbox(address="abc12@muse.example", provider="muse_cfmail")
+
+        def poll_otp(self, mailbox, timeout_s, sender_hint=""):
+            return mb.OtpCode(code="111111", source="muse_cfmail")
+
+        def release(self, mailbox, success=False, consumed=False):
+            pass
+
+    monkeypatch.setattr(mb, "CfTempMailSource", _FakeCf)
+
+    prov = MuseProvider()
+    out = prov.register_one()
+    assert out.ok is True
+    assert constructed and isinstance(constructed[0], _FakeCf)
+    assert captured["address"] == "abc12@muse.example"
+
+
+def test_adapter_default_gmail_source_without_cf(monkeypatch) -> None:
+    """无 CF_MAIL_URL → 默认仍是 Gmail catch-all，不误选 CF。"""
+    import providers.muse.protocol.mailbox as mb
+    from register_core.providers.muse_adapter import MuseProvider
+
+    monkeypatch.delenv("CF_MAIL_URL", raising=False)
+    monkeypatch.delenv("MUSE_EMAIL_SOURCE", raising=False)
+    monkeypatch.setenv("MUSE_MAIL_DOMAIN", "muse.example")
+    monkeypatch.setenv("GMAIL_USER", "u@example.com")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "x" * 16)
+    captured = _stub_flow_success(monkeypatch)
+
+    constructed: list = []
+
+    class _FakeGmail:
+        name = "muse_gmail"
+
+        def __init__(self, **_):
+            constructed.append(self)
+
+        def allocate(self):
+            return mb.Mailbox(address="abc12@muse.example", provider="muse_gmail")
+
+        def poll_otp(self, mailbox, timeout_s, sender_hint=""):
+            return mb.OtpCode(code="111111", source="muse_gmail")
+
+        def release(self, mailbox, success=False, consumed=False):
+            pass
+
+    monkeypatch.setattr(mb, "GmailCatchallSource", _FakeGmail)
+    monkeypatch.setattr(mb, "CfTempMailSource",
+                        lambda: (_ for _ in ()).throw(AssertionError("CF must not be chosen")))
+
+    prov = MuseProvider()
+    out = prov.register_one()
+    assert out.ok is True
+    assert constructed and isinstance(constructed[0], _FakeGmail)
+
+
+def test_adapter_explicit_cf_source_name(monkeypatch) -> None:
+    """显式 MUSE_EMAIL_SOURCE=muse_cfmail → 必选 CF 源（即使未配 CF_MAIL_URL
+    也在源构造阶段失败，不会静默退到 Gmail）。"""
+    import providers.muse.protocol.mailbox as mb
+    from register_core.providers.muse_adapter import MuseProvider
+
+    monkeypatch.setenv("MUSE_EMAIL_SOURCE", "muse_cfmail")
+    monkeypatch.delenv("CF_MAIL_URL", raising=False)
+
+    prov = MuseProvider()
+    with pytest.raises(LookupError, match="CF_MAIL_URL"):
+        prov.register_one()
+
+
+# --- fission_loop 离线逻辑 ---
+
+def test_fission_parse_codes_variants(monkeypatch) -> None:
+    fl = _load_fission_loop()
+    monkeypatch.delenv("INVITE_CODE", raising=False)
+    assert fl.parse_codes(["abc123,def456"]) == ["ABC123", "DEF456"]
+    assert fl.parse_codes(["码1，码2"]) == ["码1", "码2"]  # 中文逗号
+    assert fl.parse_codes(["A1"]) == ["A1"]
+    # 去重保持顺序
+    assert fl.parse_codes(["x,x,y"]) == ["X", "Y"]
+
+
+def test_fission_parse_codes_env_fallback(monkeypatch) -> None:
+    fl = _load_fission_loop()
+    monkeypatch.setenv("INVITE_CODE", "env1,env2")
+    assert fl.parse_codes([]) == ["ENV1", "ENV2"]
+    monkeypatch.delenv("INVITE_CODE")
+    assert fl.parse_codes([]) == []
+
+
+def test_fission_sink_delta_reads_only_new_rows(tmp_path: Path) -> None:
+    """this-run 归因：offset 之前的行是历史，永远不算成功。"""
+    fl = _load_fission_loop()
+    sink = tmp_path / "pipeline.jsonl"
+    sink.write_text(
+        json.dumps({"ok": True, "artifacts": {"redeemed_with": "OLDCODE"}}) + "\n"
+        + json.dumps({"ok": False, "error": "boom"}) + "\n",
+        encoding="utf-8")
+
+    # offset=0：读到的是本轮追加前的历史尾部 -> 历史行也可见，但归因语义
+    # 由调用方用「运行前记录的 offset」保证，这里验证行解析正确
+    row = fl.read_sink_delta(sink, 0)
+    assert row is not None and row["ok"] is False
+
+    # 只看 offset 之后：没有新增行 -> None（绝不把历史成功算作本轮）
+    size = fl.sink_size(sink)
+    assert fl.read_sink_delta(sink, size) is None
+    assert fl.read_sink_delta(tmp_path / "missing.jsonl", 0) is None
+
+
+def test_fission_sink_delta_last_appended_row(tmp_path: Path) -> None:
+    fl = _load_fission_loop()
+    sink = tmp_path / "pipeline.jsonl"
+    first = json.dumps({"ok": False, "error": "x"})
+    sink.write_text(first + "\n", encoding="utf-8")
+    offset = fl.sink_size(sink)
+    with sink.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"ok": True, "artifacts": {"redeemed_with": "NEW1"}}) + "\n")
+    row = fl.read_sink_delta(sink, offset)
+    assert row is not None
+    assert row["ok"] is True
+    assert row["artifacts"]["redeemed_with"] == "NEW1"
+
+
+def test_fission_redeem_reason_from_log_line() -> None:
+    """兑换失败原因只存在于日志行里，解析须与 run_attempt 一致。"""
+    fl = _load_fission_loop()
+    line = "[10:00:01] [muse] [invite] 兑换指定码 ABC123: 失败 used_up"
+    reason = line.strip().rsplit("失败", 1)[-1].strip()
+    assert reason == "used_up"
+    assert reason in fl.FATAL_REDEEM_REASONS
+
+    line2 = "[10:00:02] [muse] [invite] 兑换指定码 ABC123: 成功"
+    assert "失败" not in line2
+

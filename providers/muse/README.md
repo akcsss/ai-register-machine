@@ -3,7 +3,8 @@
 In-process browser register for **muse.ai** accounts. Rides the **Shifter free
 web proxy** (per-attempt country isolation via the `country=` param), clears
 the Cloudflare Turnstile on the proxy gate, signs up with a catch-all domain
-email, reads the OTP over Gmail IMAP (exact-To match, concurrency-safe),
+email, reads the OTP from one of the two mail channels (cloudflare_temp_email
+Worker admin/JWT, or Gmail IMAP — exact-To match, concurrency-safe),
 completes the profile (name + birthday), and — battle rule — **clicks the
 final onboarding Continue**, without which the server parks the account on
 the waitlist (waitlist != success).
@@ -15,7 +16,7 @@ the waitlist (waitlist != success).
 | Style | **In-process** (consumes `EmailSource`) |
 | Browser | Real Chrome over CDP (Playwright/patchright sync), fresh profile per attempt |
 | Egress | **Shifter web proxy** (browser → shifter.io directly; muse rides inside) |
-| Mail | `one_mail` admin catch-all (`profiles/muse-onemail.example.yaml`) or the internal `muse_gmail` source (IMAP) |
+| Mail | Dual channel: self-hosted **cloudflare_temp_email** (`muse_cfmail`, admin/JWT over HTTP) or the internal `muse_gmail` source (Gmail catch-all IMAP); `one_mail` admin catch-all also works (`profiles/muse-onemail.example.yaml`) |
 | Secret | invite `own_code` (30 uses) when invite ops run; else the account artifact |
 
 ## Host requirements
@@ -32,13 +33,19 @@ the waitlist (waitlist != success).
 | Var | Default | Meaning |
 |-----|---------|---------|
 | `MUSE_MAIL_DOMAIN` (or `MAIL_DOMAIN`) | — | **required** catch-all domain |
-| `MUSE_EMAIL_SOURCE` | empty | empty/`muse_gmail` → internal Gmail source; else a `register_core` source name (e.g. `one_mail`) |
+| `MUSE_EMAIL_SOURCE` | empty | empty → auto: `CF_MAIL_URL` set → `muse_cfmail`, else `muse_gmail`; `muse_cfmail` forces the CF channel; any other value is a `register_core` source name (e.g. `one_mail`) |
+| `CF_MAIL_URL` | — | cloudflare_temp_email **Worker backend** base (channel A). Set → beats the Gmail channel |
+| `CF_MAIL_ADMIN_PASSWORD` | — | Worker admin password → list via `/admin/mails?address=` (no per-run mailbox creation) |
+| `CF_MAIL_CUSTOM_AUTH` | — | Site-wide access password (`PASSWORDS`), if enabled |
+| `CF_MAIL_CREATE_ADDRESS` | — | `1` = force `POST /api/new_address` even with an admin password (backend only accepts created addresses) |
 | `ONEMAIL_API_BASE` / `ONEMAIL_ADMIN_KEY` / `ONEMAIL_DOMAINS` | — | one-mail admin channel (with `profiles/muse-onemail.example.yaml`) |
 | `GMAIL_USER` | — | **required** Gmail inbox address (internal source only) |
 | `GMAIL_APP_PASSWORD` | — | **required** 16-char app password |
 | `IMAP_HTTP_PROXY` | empty | HTTP CONNECT tunnel for IMAP when direct is blocked |
 | `MUSE_COUNTRY` | `hk` | Shifter exit country (`hk/mo/tw/jp/kr/sg/us/uk`) |
 | `MUSE_INVITE_MODE` | empty | `pool` (redeem from pool + own_code回流) or `own_code_only` |
+| `MUSE_REDEEM_CODE` | empty | Invite code to redeem for this account (fission child accounts) |
+| `MUSE_EMAIL_STYLE` | `random` | `random` alias, or `fission` (main-account naming: 3 upper + 2 digits) |
 | `MUSE_OTP_TIMEOUT` | `180` | OTP poll window (seconds) |
 | `MUSE_SHIFTER_BASE` | shifter.io/cn | Override the proxy base |
 | `MUSE_KEEP_BROWSER` | `0` | `1` = keep the window (attended debug) |
@@ -58,6 +65,29 @@ Credentials live in `providers/muse/.env` (gitignored) — copy
 Serial only (`--threads 1`): each attempt owns a real Chrome window.
 Batch concurrency comes from multiple runner processes (see
 `scripts/fission_loop.py` for the 1 main + 30 children invite pipeline).
+
+## Fission (`providers/muse/scripts/fission_loop.py`)
+
+Shell-outs to `register_core run` per attempt; success is attributed by
+reading only the sink rows appended **after** the pre-run byte offset
+(`read_sink_delta`) — the historical tail never counts. Subprocess timeout
+kills the whole process group (Chrome never outlives the loop).
+
+```bash
+python providers/muse/scripts/fission_loop.py --code ABC123 --subs 1   # trial
+python providers/muse/scripts/fission_loop.py --code ABC123 --subs 30  # 30 children
+python providers/muse/scripts/fission_loop.py --code 码1,码2 --subs 30 # several codes
+python providers/muse/scripts/fission_loop.py                # auto: 1 main → 30 children, loop
+python providers/muse/scripts/fission_loop.py --rounds 1 --subs 5      # debug round
+```
+
+- Child success = sink row `ok=True` **and** `artifacts.redeemed_with == code`.
+- `used_up` / `invalid` redeem reasons stop the code early (no wasted runs).
+- Main accounts mint `MUSE_EMAIL_STYLE=fission` addresses (e.g. `GFR18@domain`)
+  with `MUSE_INVITE_MODE=own_code_only`; their `artifacts.own_code` seeds the
+  next 30 child attempts.
+- Records: `accounts_fission.json` (completed rounds), `fission_attempts.jsonl`
+  (every attempt), stop early with a `STOP` file in `providers/muse/output/`.
 
 ## Artifacts
 

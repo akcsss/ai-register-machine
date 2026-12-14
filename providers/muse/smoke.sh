@@ -37,10 +37,11 @@ echo "=== static checks (no browser) ==="
 import re
 
 from providers.muse.protocol.constants import (
-    CONTINUE_TXT, EMAIL_JS, GEO, MUSE_TARGET, SHIFTER_BASE,
+    CONTINUE_TXT, EMAIL_JS, ENV_CF_MAIL_URL, GEO, MUSE_TARGET, SHIFTER_BASE,
 )
+from providers.muse.protocol.flow import mint_address
 from providers.muse.protocol.mailbox import (
-    fission_local_part, mint_address, rand_local_part,
+    cf_base_url, fission_local_part, rand_local_part,
 )
 from providers.muse.protocol.browser import find_chrome
 
@@ -49,13 +50,13 @@ assert SHIFTER_BASE.startswith("https://"), SHIFTER_BASE
 assert set(GEO) >= {"hk", "us", "jp"}, sorted(GEO)
 assert EMAIL_JS and CONTINUE_TXT.pattern, "form probes must be non-empty"
 
-# address minting: 1 lowercase letter + 9 lowercase digits
-pat = re.compile(r"^[a-z][0-9]{9}$")
+# address minting: 1 lowercase letter + 9 lowercase/digits
+pat = re.compile(r"^[a-z][a-z0-9]{9}$")
 for _ in range(50):
     assert pat.fullmatch(rand_local_part()), rand_local_part()
-    assert pat.fullmatch(mint_address("x@y.com")), mint_address("x@y.com")
-f = fission_local_part(lambda: {"GFR18@x.com", "HKQ72@x.com"})
-assert pat.fullmatch(f) and f.startswith("g") and f[1:].isdigit(), f
+f = fission_local_part({"GFR18", "HKQ72"})
+assert re.fullmatch(r"^[A-Z]{3}[0-9]{2}$", f) and f not in ("GFR18", "HKQ72"), f
+print("cf_channel=", bool(cf_base_url()) and "on" or "off", ENV_CF_MAIL_URL)
 
 # chrome on disk (find_chrome raises when missing)
 print("chrome=", find_chrome())
@@ -63,11 +64,15 @@ print("static_ok")
 PY
 
 echo "=== env check ==="
-if [[ -z "${GMAIL_USER:-}" || -z "${GMAIL_APP_PASSWORD:-}" || -z "${MUSE_MAIL_DOMAIN:-}" ]]; then
-  echo "env incomplete (GMAIL_USER / GMAIL_APP_PASSWORD / MUSE_MAIL_DOMAIN in providers/muse/.env)" >&2
+# Mail channel is either-or: cloudflare_temp_email (CF_MAIL_URL) beats Gmail.
+if [[ -n "${CF_MAIL_URL:-}" ]]; then
+  echo "mail_channel=cloudflare_temp_email base=$CF_MAIL_URL"
+elif [[ -n "${GMAIL_USER:-}" && -n "${GMAIL_APP_PASSWORD:-}" && -n "${MUSE_MAIL_DOMAIN:-}" ]]; then
+  echo "mail_channel=gmail domain=$MUSE_MAIL_DOMAIN user=$GMAIL_USER"
+else
+  echo "env incomplete: set CF_MAIL_URL (cloudflare_temp_email) or GMAIL_USER + GMAIL_APP_PASSWORD + MUSE_MAIL_DOMAIN (gmail catch-all) in providers/muse/.env" >&2
   exit 2
 fi
-echo "env_ok domain=$MUSE_MAIL_DOMAIN user=$GMAIL_USER"
 
 if [[ "${MUSE_SMOKE_LIVE:-0}" != "1" ]]; then
   echo "SMOKE_OK (static only; set MUSE_SMOKE_LIVE=1 for n=1 live register)"

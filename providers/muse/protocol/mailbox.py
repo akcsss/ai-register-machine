@@ -1,9 +1,17 @@
-"""Gmail catch-all mailbox: IMAP (app password) per-address OTP + EmailSource.
+"""Mailbox channels for muse.ai registration OTP.
 
-Ported from the toolkit's mail_watch.py. Registration emails use random
-`<prefix>@MUSE_MAIL_DOMAIN` catch-all addresses that the domain forwards into
-one Gmail inbox; OTP polling matches the **To:** header exactly so concurrent
-attempts never cross-read each other's mail.
+Two ports of the standalone muse toolkit's ``mail_watch.py``:
+
+- ``GmailCatchallSource``  — catch-all domain forwarded into one Gmail inbox
+  (``MUSE_MAIL_DOMAIN`` + ``GMAIL_USER`` / ``GMAIL_APP_PASSWORD``), polled over
+  IMAP with an exact-To match.
+- ``CfTempMailSource``     — self-hosted ``cloudflare_temp_email`` Worker
+  (``CF_MAIL_URL`` + ``MUSE_MAIL_DOMAIN``), polled over its admin API
+  (``/admin/mails``) or per-address JWT (``/api/mails``). Needs no Gmail.
+
+Registration emails use random ``<prefix>@MUSE_MAIL_DOMAIN`` catch-all
+addresses; OTP polling matches the **To:** header (or CF ``address`` field)
+exactly so concurrent attempts never cross-read each other's mail.
 """
 
 from __future__ import annotations
@@ -11,11 +19,15 @@ from __future__ import annotations
 import email as email_lib
 import email.utils
 import imaplib
+import json
 import os
 import random
 import re
 import string
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from email.header import decode_header, make_header
 from pathlib import Path
 from typing import Callable
@@ -24,6 +36,10 @@ from register_core.contracts import Mailbox, OtpCode, OtpWaitDiagnostics
 from register_core.errors import MailMissError
 
 from providers.muse.protocol.constants import (
+    ENV_CF_MAIL_ADMIN,
+    ENV_CF_MAIL_AUTH,
+    ENV_CF_MAIL_CREATE,
+    ENV_CF_MAIL_URL,
     ENV_IMAP_PROXY,
     ENV_MAIL_DOMAIN,
     ENV_MAIL_PASSWORD,
@@ -364,4 +380,259 @@ class GmailCatchallSource:
     def release(self, mailbox: Mailbox, *, success: bool, consumed: bool = False) -> None:
         # Catch-all aliases are free and single-use by construction; the ledger
         # already records every submitted address for fission dedupe.
+        return None
+
+
+# ------------------------------------------------ cloudflare_temp_email port
+
+def cf_base_url() -> str:
+    """Worker backend base (``CF_MAIL_URL``); empty = CF channel disabled."""
+    return (os.environ.get(ENV_CF_MAIL_URL) or "").strip().rstrip("/")
+
+
+def cf_admin_password() -> str:
+    return (os.environ.get(ENV_CF_MAIL_ADMIN) or "").strip()
+
+
+def _cf_http_opener():
+    proxy = (os.environ.get(ENV_IMAP_PROXY) or "").strip()
+    if proxy:
+        if "://" not in proxy:
+            proxy = "http://" + proxy
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener()
+
+
+def _cf_request(method: str, path: str, body: dict | None = None,
+                headers: dict[str, str] | None = None) -> dict | list:
+    """One JSON call against the cloudflare_temp_email Worker backend."""
+    base = cf_base_url()
+    if not base:
+        raise RuntimeError(f"missing {ENV_CF_MAIL_URL}")
+    hdrs = {
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    custom_auth = (os.environ.get(ENV_CF_MAIL_AUTH) or "").strip()
+    if custom_auth:
+        hdrs["x-custom-auth"] = custom_auth
+    if headers:
+        hdrs.update(headers)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+    try:
+        with _cf_http_opener().open(req, timeout=25) as resp:
+            raw = resp.read().decode("utf-8", "ignore")
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", "ignore")[:200]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {e.code} {path}: {err_body}") from e
+    return json.loads(raw) if raw.strip() else {}
+
+
+def _cf_parse_mail(item: dict) -> dict:
+    """Normalise one Worker mail row (raw RFC822 or plain text/html fields)."""
+    raw = item.get("raw") or ""
+    parsed = {"from": "", "to": "", "subject": "", "body": ""}
+    if raw:
+        msg = email_lib.message_from_bytes(raw.encode("utf-8", "ignore")
+                                           if isinstance(raw, str) else raw)
+        body = ""
+        if msg.is_multipart():
+            for part in msg.walk():
+                if part.get_content_type() in ("text/plain", "text/html"):
+                    try:
+                        payload = part.get_payload(decode=True)
+                        if payload is not None:
+                            body += payload.decode(part.get_content_charset() or "utf-8", "ignore")
+                    except Exception:
+                        pass
+        else:
+            try:
+                payload = msg.get_payload(decode=True)
+                if payload is not None:
+                    body = payload.decode(msg.get_content_charset() or "utf-8", "ignore")
+                else:
+                    body = str(msg.get_payload())
+            except Exception:
+                body = str(msg.get_payload())
+        parsed = {
+            "from": _decode(msg.get("From")),
+            "to": _decode(msg.get("To")),
+            "subject": _decode(msg.get("Subject")),
+            "body": body,
+        }
+    extra_body = " ".join(str(item.get(k) or "") for k in ("text", "html") if item.get(k))
+    body = parsed["body"]
+    if extra_body and extra_body not in body:
+        body = body + ("\n" + extra_body if body else extra_body)
+    return {
+        "uid": str(item.get("id") or ""),
+        "from": parsed["from"] or str(item.get("source") or ""),
+        "to": parsed["to"] or str(item.get("address") or ""),
+        "address": str(item.get("address") or ""),
+        "subject": parsed["subject"] or str(item.get("subject") or ""),
+        "body": body,
+    }
+
+
+class CfTempMailSource:
+    """EmailSource over a self-hosted cloudflare_temp_email Worker.
+
+    toolkit parity (mail_watch.py CF branch):
+
+    - admin password set → list via ``GET /admin/mails?address=`` (no mailbox
+      creation; the domain is catch-all on the Worker side).
+    - no password → ``POST /api/new_address`` mints the mailbox and caches the
+      per-address JWT; mail is listed via ``GET /api/mails`` with that JWT.
+    - `CF_MAIL_CREATE_ADDRESS=1` forces creation even with a password (needed
+      when the backend only accepts mail for created addresses).
+    """
+
+    name = "muse_cfmail"
+
+    def __init__(self, **_: object) -> None:
+        self.last_wait_diagnostics: OtpWaitDiagnostics | None = None
+        self._jwts: dict[str, str] = {}
+        if not cf_base_url():
+            raise LookupError(f"missing {ENV_CF_MAIL_URL}: cloudflare_temp_email "
+                              "Worker backend base required")
+        mail_domain()  # fail fast on missing domain at construction
+
+    # -- mailbox provisioning ------------------------------------------
+
+    def _ensure_mailbox(self, address: str, log) -> str:
+        """Create the address on the Worker when required; returns the actual
+        address to register with (the Worker may adjust it)."""
+        admin = cf_admin_password()
+        force = (os.environ.get(ENV_CF_MAIL_CREATE) or "").strip().lower() in ("1", "true", "yes")
+        if admin and not force:
+            return address
+        if address.lower() in self._jwts:
+            return address
+        local_part, _, host = address.partition("@")
+        payload: dict = {"name": local_part}
+        if host:
+            payload["domain"] = host
+        res = _cf_request("POST", "/api/new_address", body=payload)
+        if not isinstance(res, dict) or not res.get("jwt"):
+            raise RuntimeError(f"创建临时邮箱失败: {res}")
+        actual = (res.get("address") or address).strip()
+        self._jwts[actual.lower()] = res["jwt"]
+        if actual.lower() != address.lower():
+            self._jwts[address.lower()] = res["jwt"]
+        log(f"[mail] 已通过 cloudflare_temp_email 创建邮箱: {actual}")
+        return actual
+
+    def _list_mails(self, address: str, limit: int) -> list[dict]:
+        admin = cf_admin_password()
+        if admin:
+            qs = f"limit={limit}&offset=0"
+            if address:
+                qs += "&address=" + urllib.parse.quote(address)
+            res = _cf_request("GET", f"/admin/mails?{qs}",
+                              headers={"x-admin-auth": admin})
+        else:
+            jwt = self._jwts.get(address.lower(), "")
+            if not jwt:
+                raise RuntimeError(
+                    f"no JWT for {address}: call _ensure_mailbox first")
+            res = _cf_request("GET", f"/api/mails?limit={limit}&offset=0",
+                              headers={"Authorization": f"Bearer {jwt}"})
+        rows = res.get("results", []) if isinstance(res, dict) else (
+            res if isinstance(res, list) else [])
+        return [_cf_parse_mail(r) for r in rows if isinstance(r, dict)]
+
+    # -- EmailSource protocol ------------------------------------------
+
+    def allocate(self) -> Mailbox:
+        domain = mail_domain()
+        used = used_local_parts()
+        address = ""
+        for _ in range(50):
+            local = rand_local_part()
+            if local.lower() not in used:
+                address = f"{local}@{domain}"
+                break
+        if not address:
+            address = f"{rand_local_part()}@{domain}"
+        actual = self._ensure_mailbox(address, log=lambda _m: None)
+        return Mailbox(address=actual, provider=self.name)
+
+    def poll_otp(
+        self,
+        mailbox: Mailbox,
+        *,
+        timeout_s: float = 180,
+        poll_interval_s: float = 3,
+        used_codes: set[str] | None = None,
+        newer_than_epoch: float | None = None,
+        sender_hint: str | None = None,
+    ) -> OtpCode:
+        started = time.time()
+        diag = OtpWaitDiagnostics(
+            timeout_s=float(timeout_s),
+            provider=self.name,
+            sender_hint=(sender_hint or ""),
+            notes="cloudflare_temp_email admin/JWT poll, exact address match",
+        )
+        self.last_wait_diagnostics = diag
+        # Ensure the mailbox exists before the site sends to it (no-admin mode).
+        if not cf_admin_password():
+            try:
+                self._ensure_mailbox(mailbox.address, log=lambda _m: None)
+            except Exception:
+                pass
+        target = mailbox.address.lower()
+        t0 = time.time()
+        last_err = ""
+        while time.time() - t0 < timeout_s:
+            mails: list[dict] = []
+            try:
+                mails = self._list_mails(mailbox.address, limit=10)
+                if not mails and cf_admin_password() and time.time() - t0 > 20:
+                    mails = self._list_mails("", limit=15)
+            except Exception as e:
+                msg = f"{type(e).__name__}: {e}"[:160]
+                if msg != last_err:
+                    diag.notes = f"poll error: {msg}"
+                    self.last_wait_diagnostics = diag
+                    last_err = msg
+            # Candidates addressed exactly to our alias; sender_hint is a soft
+            # preference (Meta OTP comes from security@account.meta.com).
+            cands: list[tuple[int, dict]] = []
+            for m in mails:
+                addr_blob = f"{m.get('address', '')} {m.get('to', '')}".lower()
+                if target not in addr_blob:
+                    continue
+                pref = 0 if (not sender_hint or sender_hint.lower() in (m.get("from") or "").lower()) else 1
+                cands.append((pref, m))
+            for _pref, m in sorted(cands, key=lambda c: c[0]):
+                code = extract_code(m["body"])
+                if not code:
+                    continue
+                if used_codes and code in used_codes:
+                    continue
+                diag.matched_at = time.time()
+                diag.matched_after_seconds = diag.matched_at - started
+                diag.poll_count = max(1, int(diag.matched_after_seconds // max(poll_interval_s, 1)))
+                self.last_wait_diagnostics = diag
+                return OtpCode(code=code, source=self.name)
+            time.sleep(max(poll_interval_s, 1))
+        diag.elapsed_seconds = time.time() - started
+        diag.failure_class = "no_mail"
+        self.last_wait_diagnostics = diag
+        raise MailMissError(
+            f"cloudflare_temp_email OTP timeout for {mailbox.address}", diagnostics=diag
+        )
+
+    def release(self, mailbox: Mailbox, *, success: bool, consumed: bool = False) -> None:
+        # Worker addresses are disposable; the ledger records the submission.
         return None

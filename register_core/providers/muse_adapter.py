@@ -49,7 +49,12 @@ class MuseProvider:
         ).strip()
         self.country = (country or os.environ.get("MUSE_COUNTRY") or "hk").strip().lower()
         self.invite_mode = (invite_mode or os.environ.get("MUSE_INVITE_MODE") or "").strip()
-        self.redeem_code = (redeem_code or "").strip()
+        self.redeem_code = (
+            redeem_code or os.environ.get("MUSE_REDEEM_CODE") or ""
+        ).strip()
+        self.email_style = (
+            os.environ.get("MUSE_EMAIL_STYLE") or "random"
+        ).strip().lower()
         self.unique_ip = unique_ip
         self.keep_browser = keep_browser
         self.proxy = (proxy or os.environ.get("MUSE_PROXY") or "").strip()
@@ -73,9 +78,23 @@ class MuseProvider:
         if source is None:
             name = self.email_source_name
             if name in ("", "muse_gmail", "gmail_catchall"):
-                from providers.muse.protocol.mailbox import GmailCatchallSource
+                # Auto-detect the toolkit's channel priority: a configured
+                # cloudflare_temp_email Worker beats the Gmail catch-all.
+                from providers.muse.protocol.mailbox import cf_base_url
 
-                source = GmailCatchallSource()
+                if name == "" and cf_base_url():
+                    from providers.muse.protocol.mailbox import CfTempMailSource
+
+                    source = CfTempMailSource()
+                else:
+                    from providers.muse.protocol.mailbox import GmailCatchallSource
+
+                    source = GmailCatchallSource()
+            elif name in ("muse_cfmail", "cf_temp_email", "cfmail",
+                          "cloudflare_temp_email"):
+                from providers.muse.protocol.mailbox import CfTempMailSource
+
+                source = CfTempMailSource()
             else:
                 from register_core.email.registry import get_email_source
 
@@ -84,7 +103,9 @@ class MuseProvider:
         country = str(extra.get("country") or self.country or "hk").lower()
         invite_mode = str(extra.get("invite_mode") or self.invite_mode or "").strip()
         redeem_code = str(extra.get("redeem_code") or self.redeem_code or "").strip()
-        email_style = str(extra.get("email_style") or "random").strip()
+        email_style = str(
+            extra.get("email_style") or self.email_style or "random"
+        ).strip().lower()
         unique_ip = bool(extra.get("unique_ip", self.unique_ip))
         keep_browser = bool(extra.get("keep_browser", self.keep_browser))
         ws_or_port = str(extra.get("ws_or_port") or "").strip()
