@@ -965,3 +965,28 @@ def test_code_input_locator_matches_code_js_scope() -> None:
     # locator 全败时的 JS 兜底（同一元素判定 + native setter）必须存在
     assert "JS 兜底注入验证码" in src
     assert "HTMLInputElement.prototype, 'value').set" in src
+
+
+def test_otp_autosubmit_race_is_tolerated() -> None:
+    """第 6 位验证码会自动提交；快速出口下页面先跳走 → 回读必挂。
+
+    回归（muse_live_us4.log）：code 页 2s 就绪，`input_value()` 在已销毁的
+    元素上挂满 60000ms，随后两次 `click` 同样超时 → 被误判成「验证码没填进去」，
+    截图显示其实已经到了生日页。
+
+    所以：type_slow 的每次读写都要有上界（默认 60s 超时会烧掉几分钟），
+    失败后必须用「页面已前进」判定成功，并且此时**不能**点验证码步的
+    Confirm（生日页有同名按钮，会提交空生日）。
+    """
+    src = (Path(__file__).resolve().parents[2]
+           / "providers/muse/protocol/flow.py").read_text(encoding="utf-8")
+    # 1) 有界读写：自动提交后元素必死，无限等待只是白烧时间
+    assert "loc.click(timeout=8000)" in src
+    assert "loc.input_value(timeout=3000)" in src
+    # 2) 「页面已前进」判定 helper：先确认 code 表单已消失，再看 profile/birthday
+    assert "def _otp_step_advanced(" in src
+    assert "if not filled and _otp_step_advanced(page)" in src
+    # 3) 前进即成功，并跳过 code 步的 Confirm
+    assert "验证码已自动提交" in src
+    assert "跳过验证码 Confirm" in src
+    assert "auto_submitted" in src

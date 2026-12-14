@@ -140,14 +140,17 @@ def type_slow(page, loc, text: str, tries: int = 3, log: LogFn = _noop) -> bool:
     """Real keyboard input with value verification + native-setter fallback."""
     for attempt in range(tries):
         try:
-            loc.click()
+            # Bounded waits: a submit-on-last-digit field navigates away while
+            # we read back, so default 60s locator timeouts would burn minutes
+            # on an element that no longer exists (muse_live_us4.log).
+            loc.click(timeout=8000)
             page.wait_for_timeout(250)
             page.keyboard.press("Control+A")
             page.keyboard.press("Delete")
             page.wait_for_timeout(150)
             page.keyboard.type(text, delay=random.randint(70, 130))
             page.wait_for_timeout(400)
-            got = loc.input_value()
+            got = loc.input_value(timeout=3000)
             if got == text:
                 return True
             log(f"WARN 第{attempt+1}次输入不一致: {got!r}")
@@ -160,7 +163,7 @@ def type_slow(page, loc, text: str, tries: int = 3, log: LogFn = _noop) -> bool:
                         el.dispatchEvent(new Event('change', {bubbles: true}));
                     }""", text)
                 page.wait_for_timeout(300)
-                if loc.input_value() == text:
+                if loc.input_value(timeout=3000) == text:
                     log("用 input 事件兜底成功")
                     return True
             except Exception:
@@ -168,6 +171,33 @@ def type_slow(page, loc, text: str, tries: int = 3, log: LogFn = _noop) -> bool:
         except Exception as e:
             log(f"输入异常: {e}")
     return False
+
+
+def _otp_step_advanced(page, timeout_s: float = 10.0) -> bool:
+    """True when the code step already advanced to the profile step.
+
+    muse auto-submits the OTP on the 6th digit: on a fast egress the page
+    navigates before type_slow's read-back lands, so input_value() times out on
+    a detached element even though the OTP was accepted (muse_live_us4.log:
+    `[code-form] 就绪（2s）` then a 60s input_value timeout, screenshot shows the
+    birthday page). Returns False while the code form is still up.
+    """
+    try:
+        if _find_frame(page.main_frame, lambda fr: bool(fr.evaluate(CODE_JS))):
+            return False
+    except Exception:
+        pass
+    deadline = time.time() + timeout_s
+    while True:
+        for probe in (PROFILE_JS, BIRTHDAY_JS):
+            try:
+                if _find_frame(page.main_frame, lambda fr, p=probe: bool(fr.evaluate(p))):
+                    return True
+            except Exception:
+                continue
+        if time.time() >= deadline:
+            return False
+        page.wait_for_timeout(500)
 
 
 def continue_disabled(frame) -> bool:
@@ -913,11 +943,21 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
             'input[inputmode="numeric"]'
         ).first
         filled = type_slow(page, cinp, code, log=log)
+        auto_submitted = False
+        if not filled and _otp_step_advanced(page):
+            # The 6th digit auto-submits the OTP; on a fast egress the code
+            # page is gone before type_slow can read the value back. The
+            # advance IS the success proof — and the code-step Confirm must
+            # not be clicked now, because the birthday page carries the same
+            # "Confirm" label and would submit an unfilled birthday.
+            log("验证码已自动提交，页面已进入下一步（填码视为成功）")
+            filled = True
+            auto_submitted = True
         if not filled:
             # JS fallback with the exact CODE_JS element test: native setter +
             # input/dispatch so React picks it up; keeps one bad DOM from
-            # burning 3×60s of locator timeouts.
-            log("locator 三次未填中，JS 兜底注入验证码")
+            # burning repeated locator timeouts.
+            log("locator 未填中，JS 兜底注入验证码")
             ok = frame.evaluate(
                 """(code) => {
                     const el = [...document.querySelectorAll('input')].find(e =>
@@ -938,11 +978,14 @@ def _run_in_browser(tb, session_tag, address, otp_fn, opts, url,
                 cdp_shot(page, SHOTS_DIR / "reg_fail_code_input.png", log=log)
                 raise MuseFlowError("otp", "验证码输入框 locator 与 JS 兜底都未填中", "provider")
             log(f"JS 兜底已填验证码 {code}")
+        elif not auto_submitted:
+            log(f"已填验证码 {code} -> {cinp.input_value(timeout=3000)!r}")
+        if auto_submitted:
+            log("跳过验证码 Confirm（已自动提交）")
         else:
-            log(f"已填验证码 {code} -> {cinp.input_value()!r}")
-        page.wait_for_timeout(800)
-        frame.locator('button:has-text("Confirm")').first.click(force=True)
-        log("已点 Confirm（验证码）")
+            page.wait_for_timeout(800)
+            frame.locator('button:has-text("Confirm")').first.click(force=True)
+            log("已点 Confirm（验证码）")
 
         # 6. profile — Meta A/B-splits this into one page (name + birthday) or
         # two (birthday-only → name). wait_profile accepts both shapes.
